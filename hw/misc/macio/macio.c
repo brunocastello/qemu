@@ -101,6 +101,7 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
     sbd = SYS_BUS_DEVICE(&s->dbdma);
     memory_region_add_subregion(&s->bar, 0x08000,
                                 sysbus_mmio_get_region(sbd, 0));
+    DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
 
     if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
         return false;
