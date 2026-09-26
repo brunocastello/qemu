@@ -86,6 +86,9 @@
 #define TBFREQ (25UL * 1000UL * 1000UL)
 #define CLOCKFREQ (900UL * 1000UL * 1000UL)
 #define BUSFREQ (100UL * 1000UL * 1000UL)
+/* PowerMac7,3: 2.0 GHz 970, processor bus at half the core clock */
+#define U3_CLOCKFREQ (2000UL * 1000UL * 1000UL)
+#define U3_BUSFREQ (1000UL * 1000UL * 1000UL)
 
 #define NDRV_VGA_FILENAME "qemu_vga.ndrv"
 
@@ -749,10 +752,14 @@ static void ppc_core99_init(MachineState *machine)
      * Mac OS X requires a "known good" clock-frequency value; pass it one.
      * It is only reported (About This Mac, hw.cpufrequency, apps' minimum
      * requirement checks): guest timing runs off the timebase (TBFREQ).
+     * cpu-mhz overrides the machine's own (900 MHz G4, 2 GHz G5).
      */
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ,
-                   core99_machine->cpu_mhz * 1000000U);
-    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
+                   core99_machine->cpu_mhz ?
+                   core99_machine->cpu_mhz * 1000000U :
+                   machine_arch == ARCH_MAC99_U3 ? U3_CLOCKFREQ : CLOCKFREQ);
+    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ,
+                   machine_arch == ARCH_MAC99_U3 ? U3_BUSFREQ : BUSFREQ);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_ADDR, nvram_addr);
 
     /* MacOS NDRV VGA driver */
@@ -870,7 +877,8 @@ static void core99_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_add(oc, "cpu-mhz", "uint32", core99_get_cpu_mhz,
                               core99_set_cpu_mhz, NULL, NULL);
     object_class_property_set_description(oc, "cpu-mhz",
-        "CPU speed in MHz reported to the guest (100-4000, default 900); "
+        "CPU speed in MHz reported to the guest (100-4000; default 900 on "
+        "a G4, 2000 on a G5); "
         "only the reported value changes, not the emulation speed");
     object_class_property_add_bool(oc, "osx-nvram", core99_get_osx_nvram,
                                    core99_set_osx_nvram);
@@ -961,7 +969,8 @@ static void core99_instance_init(Object *obj)
     object_property_set_description(obj, "ndrv",
                                     "VGA NDRV file to pass to the firmware "
                                     "(default " NDRV_VGA_FILENAME ")");
-    cms->cpu_mhz = CLOCKFREQ / 1000000;
+
+    cms->cpu_mhz = 0;               /* the machine's own: 900 G4, 2000 G5 */
 
     return;
 }
