@@ -123,6 +123,7 @@ struct Core99MachineState {
     bool osx_nvram;         /* NVRAM layout Mac OS X can read (osx-nvram) */
     uint32_t cpu_mhz;       /* CPU speed reported to the guest, not emulated */
     bool host_video;        /* H.264 decoding on the host (host-video) */
+    uint32_t decr_cap_ms;
 };
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
@@ -232,6 +233,8 @@ static void ppc_core99_init(MachineState *machine)
 
         /* Set time-base frequency to 100 Mhz */
         cpu_ppc_tb_init(&cpus[i]->env, TBFREQ);
+        cpus[i]->env.tb_env->decr_cap_ns =
+            (int64_t)core99_machine->decr_cap_ms * SCALE_MS;
 
         qemu_register_reset(ppc_core99_reset, cpus[i]);
 
@@ -1044,7 +1047,11 @@ static void core99_instance_init(Object *obj)
 
     cms->cpu_mhz = 0;               /* the machine's own: 900 G4, 2000 G5 */
 
-    return;
+    object_property_add_uint32_ptr(obj, "decr-cap-ms", &cms->decr_cap_ms,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "decr-cap-ms",
+                                    "Fire each CPU's decrementer timer at "
+                                    "least every N ms (0 = off)");
 }
 
 static const TypeInfo core99_machine_info = {
