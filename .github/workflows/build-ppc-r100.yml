@@ -2,7 +2,7 @@ name: Build qemu-system-ppc with the R100 (macOS arm64, self-contained)
 on:
   workflow_dispatch:
     inputs:
-      runner: { description: 'runner label', default: 'macos-15' }
+      runner: { description: 'runner label', default: 'macos-26' }
   push:
     branches: [os9-r100]
     paths-ignore:
@@ -10,7 +10,7 @@ on:
       - '.github/workflows/build-openbios-r100.yml'
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
