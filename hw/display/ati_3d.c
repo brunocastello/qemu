@@ -26,6 +26,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/hbitmap.h"
+#include "exec/target_page.h"
 #include <math.h>
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -969,10 +971,34 @@ static int tex_vram_dirty(ATIVGAState *s, uint64_t mc, uint32_t len)
     if (a0 < so + sl && so < a1) {
         return -1;
     }
-    /* QEMU 10.0 (UTM): no physical_memory_test_and_clear_dirty() in common code */
+    /*
+     * QEMU 10.0 (UTM): no physical_memory_test_and_clear_dirty() in common
+     * code.  The snapshot clears whole dirty-bitmap words, 64 pages around
+     * the texture, so the pages next to it lose their marks too: the front
+     * buffer among them, and a display that converts the frame (a surface
+     * it cannot share, e.g. big-endian 32 bpp on Cocoa, or 8-16 bpp) never
+     * redrew what the 2D engine had drawn there.  Give those pages their
+     * marks back; only the texture's own are consumed.
+     */
     snap = memory_region_snapshot_and_clear_dirty(&s->vga.vram, a0, a1 - a0,
                                                   DIRTY_MEMORY_VGA);
     dirty = memory_region_snapshot_get_dirty(&s->vga.vram, snap, a0, a1 - a0);
+    {
+        uint64_t page = qemu_target_page_size();
+        uint64_t blk = page << BITS_PER_LEVEL;
+        uint64_t ram = memory_region_get_ram_addr(&s->vga.vram);
+        uint64_t b0 = QEMU_ALIGN_DOWN(ram + a0, blk);
+        uint64_t b1 = QEMU_ALIGN_UP(ram + a1, blk) - ram;
+
+        b0 = b0 > ram ? b0 - ram : 0;
+        b1 = MIN(b1, s->vga.vram_size);
+        for (uint64_t p = b0; p < b1; p += page) {
+            if ((p < a0 || p >= a1) &&
+                memory_region_snapshot_get_dirty(&s->vga.vram, snap, p, page)) {
+                memory_region_set_dirty(&s->vga.vram, p, page);
+            }
+        }
+    }
     g_free(snap);
     return dirty ? 1 : 0;
 }
