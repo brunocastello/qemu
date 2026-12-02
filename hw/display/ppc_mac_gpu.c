@@ -13040,6 +13040,15 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
         bitbang_i2c_init(&s->bbi2c, i2cbus);
         I2CSlave *i2cddc = I2C_SLAVE(qdev_new(TYPE_I2CDDC));
         i2c_slave_set_address(i2cddc, 0x50);
+        if (s->ddc_xres && s->ddc_yres) {
+            /* A monitor the size of the host screen: the Mac OS X driver
+             * lists its modes from this EDID, so the preferred mode fills
+             * the host display and no mode is larger than it. */
+            qdev_prop_set_uint32(DEVICE(i2cddc), "xres", s->ddc_xres);
+            qdev_prop_set_uint32(DEVICE(i2cddc), "yres", s->ddc_yres);
+            qdev_prop_set_uint32(DEVICE(i2cddc), "xmax", s->ddc_xres);
+            qdev_prop_set_uint32(DEVICE(i2cddc), "ymax", s->ddc_yres);
+        }
         qdev_realize_and_unref(DEVICE(i2cddc), BUS(i2cbus), &error_abort);
     }
 
@@ -13360,6 +13369,8 @@ static void ppc_mac_gpu_exit(PCIDevice *dev)
 static const Property ppc_mac_gpu_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", PPCMacGPUState, vram_size_mb, 128),
     DEFINE_PROP_BOOL("host-aspect-modes", PPCMacGPUState, host_aspect_modes, false),
+    DEFINE_PROP_UINT32("xres", PPCMacGPUState, ddc_xres, 0),
+    DEFINE_PROP_UINT32("yres", PPCMacGPUState, ddc_yres, 0),
     DEFINE_PROP_BOOL("gl-zero-copy", PPCMacGPUState, gl_zero_copy, true),
     DEFINE_PROP_STRING("biosrom", PPCMacGPUState, biosrom),
     DEFINE_PROP_STRING("renderer", PPCMacGPUState, renderer_name),
