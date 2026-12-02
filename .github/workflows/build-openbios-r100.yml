@@ -49,12 +49,13 @@ jobs:
           }
           build base
           build r100 $PATCHES/openbios-ati-radeon.diff
-          build r100-retail $PATCHES/openbios-ati-radeon.diff $PATCHES/openbios-ati-radeon-retail.diff $PATCHES/openbios-ati-radeon-atya.diff
+          build r100-retail $PATCHES/openbios-ati-radeon.diff $PATCHES/openbios-ati-radeon-retail.diff $PATCHES/openbios-ati-radeon-atya.diff $PATCHES/openbios-ati-radeon-graypage.diff
           build r100-cm8 $PATCHES/openbios-classic-macos-8.diff $PATCHES/openbios-ati-radeon.diff
           strings out/openbios-ppc-r100 | grep -q 'ATY,Rage6p'
           strings out/openbios-ppc-r100 | grep -q screamer
           strings out/openbios-ppc-r100-retail | grep -q 'ATY,RADEONp'
           strings out/openbios-ppc-r100-retail | grep -q 'etc/ati/ATYA'
+          strings out/openbios-ppc-r100-retail | grep -q 'AAPL,gray-page'
           ! strings out/openbios-ppc-r100-retail | grep -q 'ATY,Rage6p'
           ! strings out/openbios-ppc-base | grep -q 'ATY,Rage6p'
           ls -l out; file out/*; sha256sum out/*
