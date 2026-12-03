@@ -1393,59 +1393,23 @@ static bool ppcgpu_stride_diag(void)
  * taking it would size the shadow buffer (and the surface handed to the UI)
  * shorter than the rows read out of it.
  */
-/*
- * The mode the CRTC registers describe now. The display picks a new mode up
- * on its next update, but the compositor draws in it as soon as the guest has
- * programmed it: a BLT pitch belongs to this mode, not to s->disp.
- */
-static void r200_programmed_mode(PPCMacGPUState *s, uint32_t *width,
-                                 uint32_t *height, uint32_t *bpp)
-{
-    *width = (((s->regs.crtc_h_total_disp >> 16) & 0xFF) + 1) * 8;
-    *height = ((s->regs.crtc_v_total_disp >> 16) & 0x7FF) + 1;
-    switch (s->regs.crtc_gen_cntl & R200_CRTC_PIX_WIDTH_MASK) {
-    case R200_CRTC_PIX_WIDTH_8BPP:  *bpp = 8;  break;
-    case R200_CRTC_PIX_WIDTH_15BPP: *bpp = 15; break;
-    case R200_CRTC_PIX_WIDTH_16BPP: *bpp = 16; break;
-    case R200_CRTC_PIX_WIDTH_24BPP: *bpp = 24; break;
-    default:                        *bpp = 32; break;
-    }
-}
-
-/*
- * Pixels per framebuffer row in a VBE mode: the virtual width, which the
- * Mac driver pads so rows are a multiple of 64 bytes (a 1512-pixel mode).
- */
-static uint32_t ppc_mac_gpu_vbe_line_pixels(PPCMacGPUState *s)
-{
-    uint32_t virt = s->regs.vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH];
-    uint32_t w = s->regs.vbe_regs[VBE_DISPI_INDEX_XRES];
-
-    return virt > w ? virt : w;
-}
-
 static void r200_set_present_pitch(PPCMacGPUState *s, uint32_t dst_pitch)
 {
-    uint32_t w, h, bpp, min;
+    uint32_t min = s->disp.width * ((s->disp.bpp + 7) / 8);
 
-    r200_programmed_mode(s, &w, &h, &bpp);
-    min = w * ((bpp + 7) / 8);
     if (dst_pitch < min) {
         static int pitch_reject_log;
         if (pitch_reject_log < 10) {
             if (ppcgpu_stride_diag()) fprintf(stderr, "[STRIDE_CHANGE] ignoring BLT pitch %u for "
-                    "%ux%u@%u (needs %u)\n", dst_pitch, w, h, bpp, min);
+                    "%ux%u@%u (needs %u)\n", dst_pitch, s->disp.width,
+                    s->disp.height, s->disp.bpp, min);
             pitch_reject_log++;
         }
         return;
     }
     s->disp_stride_override_active = true;
     s->disp_stride_override_value = dst_pitch;
-    s->disp_stride_override_size = w << 16 | h;
-    s->disp_stride_override_bpp = bpp;
-    if (s->disp.width == w && s->disp.height == h && s->disp.bpp == bpp) {
-        s->disp.stride = dst_pitch;
-    }
+    s->disp.stride = dst_pitch;
     s->display_invalid = true;
 }
 
@@ -1534,29 +1498,30 @@ static bool ppc_mac_gpu_update_display_mode(PPCMacGPUState *s)
     }
 
     /*
-     * The stride override belongs to the mode it was seen in (the mode the
-     * guest had programmed, which the display may not have picked up yet):
-     * clear it once the display shows another mode, before it is applied
-     * below, or the new mode gets the old mode's pitch.
+     * Clear the stride override on a resolution change: it belongs to the
+     * mode it was captured in.  This has to happen before the override is
+     * applied below, or the frame that changes resolution gets the old
+     * mode's pitch with the new mode's width -- a stride shorter than a
+     * scanline, which walks off the end of the framebuffer.
      *
-     * An override restored from a snapshot (a machine woken from sleep) has
-     * no recorded mode: it belongs to the mode the snapshot restored, which
-     * this first update reads. Throwing it away sheared the desktop.
+     * Coming from no mode at all is not a resolution change.  A machine
+     * woken from sleep is a fresh device that has just had the sleeping
+     * one's registers and learned scanline length poured into it, and its
+     * first display update therefore reads as 0x0 -> 1680x1050 -- which
+     * threw away the very override the snapshot had just restored, and the
+     * desktop came back sheared into bands.  There is nothing to protect
+     * here: with no previous mode there is no stale pitch to carry over.
      */
-    if (s->disp_stride_override_active && !s->disp_stride_override_size) {
-        s->disp_stride_override_size = m->width << 16 | m->height;
-        s->disp_stride_override_bpp = m->bpp;
-    }
     if (s->disp_stride_override_active &&
-        (s->disp_stride_override_size != (m->width << 16 | m->height) ||
-         s->disp_stride_override_bpp != m->bpp)) {
+        old.width != 0 && old.height != 0 &&
+        (old.width != m->width || old.height != m->height ||
+         old.bpp != m->bpp)) {
         if (ppcgpu_stride_diag()) fprintf(stderr, "[STRIDE_CHANGE] mode change %ux%u->%ux%u: "
                 "clearing stride override (was %u)\n",
                 old.width, old.height, m->width, m->height,
                 s->disp_stride_override_value);
         s->disp_stride_override_active = false;
         s->disp_stride_override_value = 0;
-        s->disp_stride_override_size = s->disp_stride_override_bpp = 0;
     }
 
     /*
@@ -12129,7 +12094,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
                  * picks up the correct resolution. */
                 /* Y_OFFSET change → update crtc_offset for page flip */
                 if (vbe_idx == VBE_DISPI_INDEX_Y_OFFSET) {
-                    uint32_t w = ppc_mac_gpu_vbe_line_pixels(s);
+                    uint32_t w = s->regs.vbe_regs[VBE_DISPI_INDEX_XRES];
                     uint32_t bpp = s->regs.vbe_regs[VBE_DISPI_INDEX_BPP];
                     if (w == 0) w = 800;
                     if (bpp == 0) bpp = 32;
@@ -12162,11 +12127,9 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
                     s->regs.crtc_h_total_disp = ((w / 8 - 1) << 16) |
                                                 (w / 8 + 31);
                     s->regs.crtc_v_total_disp = ((h - 1) << 16) | (h + 27);
-                    uint32_t line = ppc_mac_gpu_vbe_line_pixels(s);
-                    if (line < w) line = w;
-                    s->regs.crtc_pitch = line / 8;
+                    s->regs.crtc_pitch = w / 8;
                     uint32_t y_off = s->regs.vbe_regs[VBE_DISPI_INDEX_Y_OFFSET];
-                    s->regs.crtc_offset = y_off * line * ((bpp + 7) / 8);
+                    s->regs.crtc_offset = y_off * w * ((bpp + 7) / 8);
                     s->display_invalid = true;
 
                     gpu_debug_log("VBE mode set: %ux%ux%u", w, h, bpp);
@@ -12825,7 +12788,6 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
     s->edid_read_done = false;
     s->disp_stride_override_active = false;
     s->disp_stride_override_value = 0;
-    s->disp_stride_override_size = s->disp_stride_override_bpp = 0;
     s->host_data_active = false;
     s->pm4_fifo_idx = 0;
     s->pm4_pkt_count = 0;
