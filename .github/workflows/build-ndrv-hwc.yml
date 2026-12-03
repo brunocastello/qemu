@@ -1,0 +1,21 @@
+name: Build qemu_vga_hwc.ndrv (Radeon hardware-cursor NDRV)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            roms/ndrv-hwcursor
+            pc-bios/qemu_vga_hwc.ndrv
+      - name: Patch QemuMacDrivers' qemu_vga.ndrv
+        working-directory: roms/ndrv-hwcursor
+        run: |
+          python3 -I build.py qemu_vga.orig.ndrv qemu_vga_hwc.ndrv
+          cmp qemu_vga_hwc.ndrv ../../pc-bios/qemu_vga_hwc.ndrv && echo "unchanged" || echo "differs from pc-bios"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu_vga_hwc.ndrv
+          path: roms/ndrv-hwcursor/qemu_vga_hwc.ndrv
