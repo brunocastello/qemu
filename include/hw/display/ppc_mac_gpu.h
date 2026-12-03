@@ -821,6 +821,9 @@ struct PPCMacGPUState {
      */
     bool     disp_stride_override_active;
     uint32_t disp_stride_override_value;   /* bytes per scanline */
+    /* programmed mode the override was seen in (width << 16 | height,
+     * bpp); 0 = not known (restored from a snapshot: keep it) */
+    uint32_t disp_stride_override_size, disp_stride_override_bpp;
 
     /*
      * Render targets the Metal backend drew into during the current frame.
