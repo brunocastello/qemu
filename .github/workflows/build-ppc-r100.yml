@@ -18,6 +18,15 @@ jobs:
         run: |
           brew install ninja pkgconf glib pixman libslirp shaderc spirv-cross glslang vulkan-headers vulkan-loader molten-vk dylibbundler spice-protocol spice-server
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q distlib tomli
+      - name: Rebuild qemu_vga_hwc.ndrv (Radeon NDRV) from roms/ndrv-hwcursor
+        run: |
+          python3 -I roms/ndrv-hwcursor/build.py roms/ndrv-hwcursor/qemu_vga.orig.ndrv /tmp/qemu_vga_hwc.ndrv
+          cmp /tmp/qemu_vga_hwc.ndrv pc-bios/qemu_vga_hwc.ndrv && echo "pc-bios copy is current" || echo "pc-bios copy differs: using the rebuilt NDRV"
+          cp /tmp/qemu_vga_hwc.ndrv pc-bios/qemu_vga_hwc.ndrv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu_vga_hwc.ndrv
+          path: pc-bios/qemu_vga_hwc.ndrv
       - name: Configure and build
         run: |
           mkdir build && cd build
