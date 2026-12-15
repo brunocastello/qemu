@@ -857,12 +857,19 @@ if get_option('hvdbt_engine') != ''
   hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
   hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
   hvdbt = declare_dependency(
-    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include'],
+    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include',
+                   # VirtualIntelMac's hardware video sources (target/i386/tcg/system/vim-video-hc.c)
+                   '-I' + get_option('hvdbt_engine') / '../PassthroughVideo'],
     link_args: [hvdbt_library, '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
                 '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
                 '-Wl,-rpath,/usr/lib/swift',
-                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+                '-framework', 'Foundation', '-framework', 'Hypervisor',
+                '-framework', 'VideoToolbox', '-framework', 'CoreMedia',
+                '-framework', 'CoreVideo', '-framework', 'IOSurface',
+                '-framework', 'CoreFoundation'])
   hvdbt_link_depends = files(hvdbt_library)
+  # target/i386/tcg/misc_helper.c forwards the video CPUID leaf to vim-video-hc.c
+  add_project_arguments('-DVIM_VIDEO_HC', language: ['c', 'objc'])
 endif
 midl = not_found
 widl = not_found
