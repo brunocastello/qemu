@@ -1612,13 +1612,26 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 {
     ram_addr_t ram_addr = mem_vaddr + full->xlat_section;
 
+    bool tracked = true;
+
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
     if (unlikely(tcg_handoff)) {
-        tcg_handoff->note_write(ram_addr, size, true);
+        tracked = tcg_handoff->note_write(ram_addr, size, true);
     }
 
     if (!cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        tb_invalidate_phys_range_fast(ram_addr, size, retaddr);
+        bool no_tbs = tb_invalidate_phys_range_fast(ram_addr, size, retaddr);
+        /*
+         * The hybrid engine keeps every RAM page code-clean so that TCG
+         * reports its writes. A page with no TB and nothing the engine tracks
+         * then stayed clean forever, and every store to it took this path:
+         * Leopard's copyout ran at 60 MB/s. Let it go dirty, as a page whose
+         * TBs were all invalidated does; the engine re-protects written pages
+         * when it hands the vCPU back to TCG.
+         */
+        if (unlikely(tcg_handoff) && !tracked && no_tbs) {
+            cpu_physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
+        }
     }
 
     /*
