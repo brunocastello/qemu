@@ -8,7 +8,7 @@ on:
       runner: { description: 'runner label', default: 'xcode-27' }
       all_targets: { description: 'compile every softmmu target (UTM build coverage)', type: boolean, default: false }
   push:
-    branches: [intel-vim]
+    branches: [intel-vim, intel-vim-23]
 env:
   VIM_REPO: https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon.git
   VIM_COMMIT: 63a0b6072a418621364560c374aef8b36da2fd4b   # VirtualIntelMac 2.3.3
