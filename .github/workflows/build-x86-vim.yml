@@ -14,7 +14,7 @@ env:
   VIM_COMMIT: 63a0b6072a418621364560c374aef8b36da2fd4b   # VirtualIntelMac 2.3.3
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-14' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
