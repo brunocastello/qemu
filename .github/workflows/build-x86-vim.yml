@@ -27,7 +27,7 @@ jobs:
           git init -q vim && cd vim
           git remote add origin "$VIM_REPO"
           git sparse-checkout set Source/PassthroughOpenGL Source/scripts Source/prebuilt/PassthroughOpenGL/common \
-            Source/vendor/qemu/include/hw/display Source/vendor/qemu/hw/display Source/vendor/source/VMsvga2 Source/probes Source/tools Source/HybridHypervisor Source/PassthroughVideo
+            Source/vendor/qemu/include/hw/display Source/vendor/qemu/hw/display Source/vendor/source/VMsvga2 Source/probes Source/tools Source/HybridHypervisor Source/PassthroughVideo Source/PassthroughOpenCL
           git fetch -q --depth 1 --filter=blob:none origin "$VIM_COMMIT" && git checkout -q FETCH_HEAD
           # our in-process VRAM/RAM handoff (UTM's sandbox refuses bootstrap services)
           cp "$GITHUB_WORKSPACE/hw/display/vim-vram-memory.h" Source/vendor/qemu/hw/display/vim-vram-memory.h
