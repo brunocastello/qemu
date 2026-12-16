@@ -99,6 +99,7 @@ typedef struct VIMCameraStream {
     uint8_t mjpeg_frames;
     uint32_t frame_length[2];
     uint32_t interval;
+    uint32_t frame_due; /* bus time of the next frame's start, 100 ns */
     uint16_t max_payload;
     uint8_t have_negotiated;
     uint8_t negotiated[VIM_CAMERA_PROBE_BYTES];

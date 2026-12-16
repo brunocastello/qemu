@@ -442,6 +442,22 @@ void vim_camera_note_bus_frame(uint32_t frindex) {
     vim_bus_frindex = frindex;
 }
 
+/*
+ * Not in VirtualIntelMac: hold each frame to the advertised interval. The
+ * last picture is sent again when the host has no new one, and without this
+ * it goes out as fast as the endpoint carries it: over 100 frames a second
+ * for a 190 KB JPEG, which the guest then decodes and records.
+ */
+static int frame_is_due(VIMCameraStream *stream) {
+    uint32_t now = vim_bus_frames * 10000u + (vim_bus_frindex & 7u) * 1250u;
+    int32_t early = (int32_t)(stream->frame_due - now);
+    if (early > 0 && early <= (int32_t)stream->interval) return 0;
+    /* Keep the average rate, but do not catch up after a pause. */
+    if (early > 0 || early < -(int32_t)stream->interval) stream->frame_due = now;
+    stream->frame_due += stream->interval;
+    return 1;
+}
+
 int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity) {
     unsigned header = stream->isight ? 0 : VIM_CAMERA_PAYLOAD_HEADER;
     uint32_t chunk, total;
@@ -477,6 +493,13 @@ int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity
         stream->active_valid = 1;
         stream->offset = 0;
         stream->isight_header = 0;
+    }
+    if (!stream->isight && stream->offset == 0) {
+        if (!frame_is_due(stream)) return 0;
+        if (stream->pending_valid) { /* a newer picture came while waiting */
+            stream->active ^= 1;
+            stream->pending_valid = 0;
+        }
     }
     if (stream->isight && !stream->isight_header) {
         static const uint8_t signature[12] = {
