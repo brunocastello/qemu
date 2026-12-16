@@ -694,7 +694,7 @@ static void apple_gfx_fb_update_display(void *opaque)
 }
 
 static NSArray<PGDisplayMode *> *apple_gfx_modes_around(uint32_t width, uint32_t height);
-static bool apple_gfx_initial_size(uint32_t *width, uint32_t *height);
+static bool apple_gfx_initial_size(AppleGFXState *s, uint32_t *width, uint32_t *height);
 
 static void apple_gfx_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
 {
@@ -1206,9 +1206,7 @@ static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor_for(
         const AppleGFXDisplayMode *preferred = s->num_display_modes ?
             &s->display_modes[0] : &apple_gfx_default_modes[0];
         uint32_t width = preferred->width_px, height = preferred->height_px;
-        if (s->arm64_inproc && !app && !s->num_display_modes) {
-            apple_gfx_initial_size(&width, &height);
-        }
+        apple_gfx_initial_size(s, &width, &height);
         disp_desc.sizeInMillimeters = NSMakeSize(
             width * hostMM.width / hostPixelsWide,
             height * hostMM.height / hostPixelsHigh);
@@ -1374,17 +1372,25 @@ static NSArray<PGDisplayMode *> *apple_gfx_modes_around(uint32_t width, uint32_t
     return apple_gfx_create_display_mode_array(modes, count);
 }
 
-/* The size a full-screen window can show: the front end's, or the host's main display. */
-static bool apple_gfx_initial_size(uint32_t *width, uint32_t *height)
+/*
+ * First size for a guest that can choose: the front end's only display mode (what a
+ * full-screen window can show), else the host's main display. Not when the user lists modes.
+ */
+static bool apple_gfx_initial_size(AppleGFXState *s, uint32_t *width, uint32_t *height)
 {
-    const char *size = getenv("PVG_OOP_INITIAL_SIZE");
-    unsigned w = 0, h = 0;
+    size_t w = 0, h = 0;
 
-    if (!size || sscanf(size, "%ux%u", &w, &h) != 2) {
+    if (!s->arm64_inproc || s->app || s->num_display_modes > 1) {
+        return false;
+    }
+    if (s->num_display_modes) {
+        w = s->display_modes[0].width_px;
+        h = s->display_modes[0].height_px;
+    } else {
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
-        w = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
-        h = mode ? CGDisplayModeGetPixelHeight(mode) : 0;
         if (mode) {
+            w = CGDisplayModeGetPixelWidth(mode);
+            h = CGDisplayModeGetPixelHeight(mode);
             CGDisplayModeRelease(mode);
         }
     }
@@ -1489,8 +1495,7 @@ static void apple_gfx_attach_displays(AppleGFXState *s)
             s->app->frame_height = s->saved_frame_height;
             s->app->surface_generation++;
         }
-    } else if (s->arm64_inproc && !s->app && !s->num_display_modes &&
-               apple_gfx_initial_size(&initial_width, &initial_height)) {
+    } else if (apple_gfx_initial_size(s, &initial_width, &initial_height)) {
         mode_array = apple_gfx_modes_around(initial_width, initial_height);
     } else {
         mode_array = apple_gfx_create_display_mode_array(display_modes, num_display_modes);
