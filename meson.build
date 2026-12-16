@@ -87,6 +87,10 @@ if host_os == 'darwin' and \
    add_languages('objc', required: true, native: false)
   all_languages += ['objc']
   objc = meson.get_compiler('objc')
+  if host_machine.cpu_family() == 'aarch64' and add_languages('objcpp', required: true, native: false)
+    all_languages += ['objcpp']
+    objcpp = meson.get_compiler('objcpp')
+  endif
 endif
 
 have_rust = add_languages('rust', native: false,
@@ -892,7 +896,11 @@ elif host_os == 'darwin'
   iokit = dependency('appleframeworks', modules: 'IOKit', required: false)
   iosurface = dependency('appleframeworks', modules: 'IOSurface', required: false)
   host_dsosuf = '.dylib'
-  pvg = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'Foundation', 'CoreGraphics'],
+  # On Apple silicon ParavirtualizedGraphics is opened at run time: the host's own, or the
+  # donor that still speaks the Intel guest protocol. Linking it would load both.
+  pvg = dependency('appleframeworks',
+                   modules: (host_arch == 'aarch64' ? [] : ['ParavirtualizedGraphics']) +
+                            ['Metal', 'IOSurface', 'Foundation', 'CoreGraphics'],
                    required: get_option('pvg'))
   metal = dependency('appleframeworks', modules: 'Metal', required: false)
   quartzcore = dependency('appleframeworks', modules: ['OpenGL', 'QuartzCore'], required: false)
