@@ -68,7 +68,6 @@ jobs:
           cp vim/Source/prebuilt/pvg-donor/default.metallib "$F/Versions/A/Resources/default.metallib"
           lipo -archs "$F/Versions/A/ParavirtualizedGraphics"
           codesign -f -s - "$F"
-          find donor -name libLLVM.dylib -exec codesign -f -s - {} +
       - name: Bundle
         run: |
           mkdir -p dist/lib
