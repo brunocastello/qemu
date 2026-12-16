@@ -37,6 +37,7 @@ struct USBCameraState {
     USBDevice dev;
     CharBackend chr;
     char *names_path;
+    uint32_t functions;
     unsigned nfunctions;
     char *names[VIM_CAMERA_MAX_FUNCTIONS];
     VIMCameraStream stream[VIM_CAMERA_MAX_FUNCTIONS];
@@ -321,8 +322,10 @@ static int usb_camera_load_names(USBCameraState *s, Error **errp)
         g_strfreev(lines);
     }
     if (!s->nfunctions) {
-        s->names[0] = g_strdup("Pentamirror Driver");
-        s->nfunctions = 1;
+        /* The host's camera directory names them once it connects. */
+        do {
+            s->names[s->nfunctions++] = g_strdup("Pentamirror Driver");
+        } while (s->nfunctions < MIN(s->functions, VIM_CAMERA_MAX_FUNCTIONS));
     }
     if (s->isight) {
         s->nfunctions = 1;
@@ -674,6 +677,8 @@ static const Property usb_camera_properties[] = {
     DEFINE_PROP_CHR("chardev", USBCameraState, chr),
     DEFINE_PROP_BOOL("isight", USBCameraState, isight, false),
     DEFINE_PROP_STRING("names", USBCameraState, names_path),
+    /* Cameras to offer when there is no names file. */
+    DEFINE_PROP_UINT32("functions", USBCameraState, functions, 1),
     DEFINE_PROP_UINT32("fps", USBCameraState, fps, VIM_CAMERA_FPS),
     /* Motion-JPEG frames to offer: 0 none, 1 adds 1280x720, 2 also 1920x1080. */
     DEFINE_PROP_UINT32("mjpeg", USBCameraState, mjpeg, 0),
