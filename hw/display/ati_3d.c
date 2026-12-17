@@ -667,6 +667,20 @@ bool ati_3d_track_info(ATIVGAState *s, uint64_t off, uint32_t *fmt,
     return false;
 }
 
+static void tex_invalidate_vram_range(ATI3DState *t, uint64_t off, uint64_t len)
+{
+    if (!len) {
+        return;
+    }
+    for (uint16_t i = 0; i < t->tex_live; i++) {
+        ATITexSlot *e = &t->tex_slots[i];
+        if (e->resident && e->vram_clean && e->in_vram &&
+            off < e->vram_off + e->desc.len && e->vram_off < off + len) {
+            e->vram_clean = false;
+        }
+    }
+}
+
 void ati_3d_vram_written(ATIVGAState *s, uint64_t off, uint64_t len)
 {
     ATI3DState *t = s->r3d;
