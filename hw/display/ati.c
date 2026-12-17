@@ -2142,6 +2142,7 @@ static void ati_vga_reset(DeviceState *dev)
     s->host_data.col = 0;
     ati_cp_reset(s);
     if (ati_is_radeon(s)) {
+        ati_3d_tex_reset(s);
         /* The classic Mac OpenGL driver polls the idle-clean mask during
          * glFinish. Hand off an idle engine with both cache-clean waits
          * selected; a zero mask makes every finish reach its retry timeout. */
@@ -2154,6 +2155,9 @@ static void ati_vga_exit(PCIDevice *dev)
     ATIVGAState *s = ATI_VGA(dev);
 
     timer_del(&s->vblank_timer);
+    if (ati_is_radeon(s)) {
+        ati_3d_exit(s);
+    }
     graphic_console_close(s->vga.con);
 }
 
@@ -2168,6 +2172,7 @@ static const Property ati_vga_properties[] = {
     DEFINE_PROP_UINT64("x-linear-aper-size", ATIVGAState, linear_aper_sz, 0),
     DEFINE_PROP_UINT32("x-debug", ATIVGAState, debug, 0),
     DEFINE_PROP_UINT32("x-vblank-hz", ATIVGAState, vblank_hz, 60),
+    DEFINE_PROP_BOOL("x-tex-alpha", ATIVGAState, tex_alpha, true),
     DEFINE_EDID_PROPERTIES(ATIVGAState, i2cddc.edid_info),
 };
 

@@ -13,6 +13,10 @@ The R100 model (Radeon 7000, PCI 1002:5144) in `ati.c`, `ati_2d.c`,
   back end loaded with `dlopen()`), `ati/classicmac-radeon-idle.patch`,
   `ati/classicmac-texture-swap.patch` and `ati/retroboot-radeon-cursor.patch`
   (RetroBoot `88d074a55b00af7507e9412734ee83fd988876b3`, cursor hunks only).
+- ClassicMac `6aabb192` (2026-12-11): `ati/classicmac-texture-eviction.patch`
+  and `ati/retroboot-ati-tex-alpha.patch` (RetroBoot PR #27; its
+  `ALPHA_IN_MAP` half was already here as `alpha_one`).  The five patches of
+  RetroBoot PR #28 (fewer 3D readbacks) are not ported yet.
 - Not ported: `ati/classicmac-host-resize.patch` and `host_display.[ch]`
   (they need ClassicMac's own display-control mailbox and guest driver); the
   WGL/Windows back end is not part of these patches.
