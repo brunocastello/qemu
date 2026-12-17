@@ -174,6 +174,7 @@ struct ATIVGAState {
     uint64_t mode_sig;           /* ati_mode_signature() of the applied mode */
     uint8_t use_pixman;
     bool cursor_guest_mode;
+    bool tex_alpha;             /* RetroBoot: x-tex-alpha */
     uint32_t fw_mask;           /* front-buffer watch: writers since last check */
     uint64_t fw_hash;
     unsigned fw_tick;
@@ -225,6 +226,8 @@ void ati_cp_reset(ATIVGAState *s);
 
 /* ati_3d.c */
 void ati_3d_init(ATIVGAState *s);
+void ati_3d_tex_reset(ATIVGAState *s);
+void ati_3d_exit(ATIVGAState *s);
 void ati_3d_packet(ATIVGAState *s, uint8_t op, const uint32_t *d, unsigned n);
 void ati_3d_reg_write(ATIVGAState *s, hwaddr addr, uint32_t data);
 enum { ATI_SYNC_2D, ATI_SYNC_STATUS, ATI_SYNC_VBLANK, ATI_SYNC_N };
