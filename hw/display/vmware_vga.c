@@ -77,6 +77,8 @@ struct vmsvga_state_s {
     /* Host display size, requested once the driver opts into large scanout
      * (the boot panel is bounded to the 16 MiB driver reserve). */
     uint32_t host_panel_width, host_panel_height, host_panel_scale;
+    /* The panel before the driver enabled the large scanout; back on reset */
+    uint32_t boot_panel_width, boot_panel_height, boot_panel_scale;
     bool legacy_panel_hidpi;
     bool legacy_panel_irq_enabled;
     bool legacy_panel_large_scanout;
@@ -333,6 +335,16 @@ static unsigned vmsvga_max_height(const struct vmsvga_state_s *s)
 {
     return !s->passthrough_opengl_bridge ? SVGA_MAX_HEIGHT :
            s->legacy_panel_large_scanout ? SVGA_VIM_LARGE_DIMENSION : 1600;
+}
+
+/* Panels the guest driver accepts at boot (VMsvga2 configureNativePanel). */
+static bool vmsvga_host_panel_is_native(const struct vmsvga_state_s *s)
+{
+    uint32_t width = s->host_panel_width, height = s->host_panel_height;
+
+    return width >= 640 && height >= 400 &&
+           (uint64_t)width * height * 4 <= SVGA_VIM_LARGE_SCANOUT_BYTES &&
+           (s->host_panel_scale != 2 || (width >= 2048 && height >= 1536));
 }
 
 static void vmsvga_ui_info(void *opaque, uint32_t head, QemuUIInfo *info);
@@ -1439,11 +1451,18 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
              * The app may have sent its size before the driver attached. A
              * window size (dynamic resolution) wins: in full screen it is the
              * usable screen area; otherwise grow to the host display size the
-             * boot panel could not hold.
+             * boot panel could not hold. The driver reads the panel after this
+             * write, so the host size can be the panel itself. A resize request
+             * would switch the guest to that size on every boot, over the
+             * resolution saved in its Displays preferences.
              */
             QemuUIInfo info = *dpy_get_ui_info(s->vga.con);
             if (s->ui_info_seen && info.width >= 800 && info.height >= 600) {
                 vmsvga_panel_from_ui_info(s, &info);
+            } else if (s->host_panel_width && vmsvga_host_panel_is_native(s)) {
+                s->legacy_panel_width = s->host_panel_width;
+                s->legacy_panel_height = s->host_panel_height;
+                s->legacy_panel_scale = s->host_panel_scale;
             } else if (s->host_panel_width) {
                 vmsvga_request_panel(s, s->host_panel_width, s->host_panel_height,
                                      s->host_panel_scale);
@@ -1756,6 +1775,9 @@ static void vmsvga_reset(DeviceState *dev)
     s->legacy_panel_request_scale = 0;
     s->legacy_panel_irq_enabled = false;
     s->legacy_panel_large_scanout = false;
+    s->legacy_panel_width = s->boot_panel_width;
+    s->legacy_panel_height = s->boot_panel_height;
+    s->legacy_panel_scale = s->boot_panel_scale;
     if (s->passthrough_opengl_bridge) {
         pci_set_irq(PCI_DEVICE(dev), 0);
     }
@@ -2180,6 +2202,9 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "Research panel geometry exceeds the qualified framebuffer or HiDPI bounds");
         return;
     }
+    s->chip.boot_panel_width = s->chip.legacy_panel_width;
+    s->chip.boot_panel_height = s->chip.legacy_panel_height;
+    s->chip.boot_panel_scale = s->chip.legacy_panel_scale;
 
     dev->config[PCI_CACHE_LINE_SIZE] = 0x08;
     dev->config[PCI_LATENCY_TIMER] = 0x40;
