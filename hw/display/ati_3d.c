@@ -26,6 +26,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/hbitmap.h"
+#include "exec/target_page.h"
 #include <math.h>
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -172,22 +174,43 @@ static void watch_land(ATIVGAState *s, uint64_t off, uint64_t len);
 
 #define MAX_TRACK 8
 
-typedef struct ATITexCache {
-    uint64_t key;
-    uint32_t gen;
-    uint32_t mc, len;
-    bool valid;
-} ATITexCache;
+typedef struct ATITexDesc {
+    uint32_t mc;
+    uint32_t pitch;
+    uint32_t len;
+    uint16_t w, h;
+    uint8_t fmt;
+    uint8_t swap;
+    uint8_t levels;
+} ATITexDesc;
 
-#define TEXC_BITS 12
-#define TEXC_N (1 << TEXC_BITS)
+typedef struct ATITexSlot {
+    bool resident;             /* live in the matching GL slot along the FIFO */
+    bool vram_clean;           /* VRAM dirty log matches uploaded bytes */
+    bool in_vram;              /* mc translated to VRAM at vram_off */
+    ATITexDesc desc;
+    uint64_t vram_off;
+    uint64_t key;              /* unique monotonic residency id */
+    uint32_t gen;              /* content hash of uploaded bytes */
+    uint16_t bucket;
+    int16_t hnext;
+    int16_t lru_prev;
+    int16_t lru_next;
+} ATITexSlot;
+
+#define TEX_HASH_BITS 12
+#define TEX_HASH_N (1 << TEX_HASH_BITS)
 
 struct ATI3DState {
     ATIRenderer *r;
     bool failed;
     ATITrack track[MAX_TRACK];
-    ATITexCache texc[TEXC_N];
-    uint32_t tex_gen;
+    ATITexSlot tex_slots[ATI_TEX_SLOTS];
+    int16_t tex_buckets[TEX_HASH_N];
+    int16_t tex_lru_head;
+    int16_t tex_lru_tail;
+    uint16_t tex_live;
+    uint64_t tex_seq;
     ATIVertex *vbuf;
     unsigned vbuf_cap;
     uint32_t *mbuf;                   /* 3D_RNDR_GEN_INDX_PRIM: fetched vertex dwords */
@@ -216,11 +239,12 @@ struct ATI3DState {
     float tcl_vtx[8];                 /* its object x y z w, clip x y z w */
     uint64_t tcl_draws;
     uint64_t draws, verts, syncs, readbacks, uploads, texuploads, texhits;
+    uint64_t tex_evictions;
     uint64_t zclears, upload_skips, flips, vblank_waits, readbacks_joined;
     uint64_t gl_fills;          /* RetroBoot: 2D fills done as GL clears */
     uint64_t rb_why[ATI_SYNC_N];      /* readbacks by cause: 2D, status read, vblank */
     uint64_t vb_fetch, vb_idx;        /* vertices fetched and decoded / drawn, 3D_RNDR_GEN_INDX_PRIM */
-    char stats[768];
+    char stats[1024];
     char gl_info[256];                /* ClassicMac: host GL renderer, "" when off */
 };
 
@@ -647,7 +671,10 @@ void ati_3d_vram_written(ATIVGAState *s, uint64_t off, uint64_t len)
 {
     ATI3DState *t = s->r3d;
 
-    for (int i = 0; t && i < MAX_TRACK; i++) {
+    if (!t) {
+        return;
+    }
+    for (int i = 0; i < MAX_TRACK; i++) {
         ATITrack *k = &t->track[i];
         uint64_t koff, contig;
         uint64_t klen = (uint64_t)k->img.pitch * k->img.h;
@@ -658,6 +685,7 @@ void ati_3d_vram_written(ATIVGAState *s, uint64_t off, uint64_t len)
             k->gl_valid = false;
         }
     }
+    tex_invalidate_vram_range(t, off, len);
 }
 
 /*
@@ -944,6 +972,149 @@ static uint16_t wrap_mode(unsigned c)
     }
 }
 
+static void tex_cache_init(ATI3DState *t)
+{
+    memset(t->tex_slots, 0, sizeof(t->tex_slots));
+    for (int i = 0; i < ATI_TEX_SLOTS; i++) {
+        t->tex_slots[i].hnext = -1;
+        t->tex_slots[i].lru_prev = -1;
+        t->tex_slots[i].lru_next = -1;
+    }
+    for (int i = 0; i < TEX_HASH_N; i++) {
+        t->tex_buckets[i] = -1;
+    }
+    t->tex_lru_head = -1;
+    t->tex_lru_tail = -1;
+    t->tex_live = 0;
+}
+
+static uint16_t tex_desc_bucket(const ATITexDesc *d)
+{
+    uint64_t h = ((uint64_t)d->mc << 32) ^
+                 ((uint64_t)d->pitch << 16) ^
+                 ((uint64_t)d->len << 8) ^
+                 ((uint64_t)d->w << 20) ^
+                 ((uint64_t)d->h << 4) ^
+                 ((uint64_t)d->fmt << 48) ^
+                 ((uint64_t)d->swap << 56) ^
+                 ((uint64_t)d->levels << 60);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (uint16_t)(h >> (64 - TEX_HASH_BITS));
+}
+
+static bool tex_desc_eq(const ATITexDesc *a, const ATITexDesc *b)
+{
+    return a->mc == b->mc && a->pitch == b->pitch && a->len == b->len &&
+           a->w == b->w && a->h == b->h && a->fmt == b->fmt &&
+           a->swap == b->swap && a->levels == b->levels;
+}
+
+static void tex_lru_remove(ATI3DState *t, int16_t idx)
+{
+    ATITexSlot *e = &t->tex_slots[idx];
+
+    if (e->lru_prev >= 0) {
+        t->tex_slots[e->lru_prev].lru_next = e->lru_next;
+    } else {
+        t->tex_lru_head = e->lru_next;
+    }
+    if (e->lru_next >= 0) {
+        t->tex_slots[e->lru_next].lru_prev = e->lru_prev;
+    } else {
+        t->tex_lru_tail = e->lru_prev;
+    }
+    e->lru_prev = -1;
+    e->lru_next = -1;
+}
+
+static void tex_lru_push_head(ATI3DState *t, int16_t idx)
+{
+    ATITexSlot *e = &t->tex_slots[idx];
+
+    e->lru_prev = -1;
+    e->lru_next = t->tex_lru_head;
+    if (t->tex_lru_head >= 0) {
+        t->tex_slots[t->tex_lru_head].lru_prev = idx;
+    } else {
+        t->tex_lru_tail = idx;
+    }
+    t->tex_lru_head = idx;
+}
+
+static void tex_lru_touch(ATI3DState *t, int16_t idx)
+{
+    if (t->tex_lru_head == idx) {
+        return;
+    }
+    tex_lru_remove(t, idx);
+    tex_lru_push_head(t, idx);
+}
+
+static int16_t tex_hash_find(ATI3DState *t, const ATITexDesc *d, uint16_t bucket)
+{
+    for (int16_t idx = t->tex_buckets[bucket]; idx >= 0;
+         idx = t->tex_slots[idx].hnext) {
+        if (t->tex_slots[idx].resident && tex_desc_eq(&t->tex_slots[idx].desc, d)) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+static void tex_hash_insert(ATI3DState *t, int16_t idx, uint16_t bucket)
+{
+    ATITexSlot *e = &t->tex_slots[idx];
+
+    e->bucket = bucket;
+    e->hnext = t->tex_buckets[bucket];
+    t->tex_buckets[bucket] = idx;
+}
+
+static void tex_hash_remove(ATI3DState *t, int16_t idx)
+{
+    ATITexSlot *e = &t->tex_slots[idx];
+    int16_t *pp = &t->tex_buckets[e->bucket];
+
+    while (*pp >= 0) {
+        if (*pp == idx) {
+            *pp = e->hnext;
+            e->hnext = -1;
+            return;
+        }
+        pp = &t->tex_slots[*pp].hnext;
+    }
+}
+
+static int16_t tex_alloc_slot(ATI3DState *t, const ATITexDesc *d,
+                              uint16_t bucket)
+{
+    int16_t idx;
+    ATITexSlot *e;
+
+    if (t->tex_live < ATI_TEX_SLOTS) {
+        idx = (int16_t)t->tex_live++;
+        e = &t->tex_slots[idx];
+    } else {
+        idx = t->tex_lru_tail;
+        e = &t->tex_slots[idx];
+        tex_hash_remove(t, idx);
+        tex_lru_remove(t, idx);
+        t->tex_evictions++;
+    }
+    e->resident = true;
+    e->vram_clean = false;
+    e->in_vram = false;
+    e->vram_off = 0;
+    e->desc = *d;
+    e->key = ++t->tex_seq;
+    e->gen = 0;
+    tex_hash_insert(t, idx, bucket);
+    tex_lru_push_head(t, idx);
+    return idx;
+}
+
 /*
  * Has a texture in VRAM been written since we last looked?  Uses the VGA
  * dirty log, which catches CPU writes through the apertures as well as the
@@ -952,7 +1123,9 @@ static uint16_t wrap_mode(unsigned c)
  * that the scanout uses are left to the display.
  * Returns 1 dirty, 0 clean, -1 not tracked (caller compares contents).
  */
-static int tex_vram_dirty(ATIVGAState *s, uint64_t mc, uint32_t len)
+static int tex_vram_dirty(ATIVGAState *s, uint64_t mc, uint32_t len,
+                          uint64_t *vram_off, uint64_t *a0_out,
+                          uint64_t *a1_out)
 {
     uint64_t off, contig, so, sl, a0, a1;
     DirtyBitmapSnapshot *snap;
@@ -962,6 +1135,7 @@ static int tex_vram_dirty(ATIVGAState *s, uint64_t mc, uint32_t len)
         contig < len) {
         return -1;
     }
+    *vram_off = off;
     so = s->regs.crtc_offset & 0x07ffffff;
     sl = (uint64_t)s->vga.vbe_line_offset * s->vga.vbe_regs[VBE_DISPI_INDEX_YRES];
     a0 = QEMU_ALIGN_DOWN(off, 4096);
@@ -969,10 +1143,34 @@ static int tex_vram_dirty(ATIVGAState *s, uint64_t mc, uint32_t len)
     if (a0 < so + sl && so < a1) {
         return -1;
     }
-    /* QEMU 10.0 (UTM): no physical_memory_test_and_clear_dirty() in common code */
+    *a0_out = a0;
+    *a1_out = a1;
+    /*
+     * QEMU 10.0 (UTM): no physical_memory_test_and_clear_dirty() in common
+     * code.  The snapshot clears whole dirty-bitmap words, 64 pages around
+     * the texture.  Give the pages next to it (other textures, the front
+     * buffer) their marks back, so only the texture's own are consumed, as
+     * that function does.
+     */
     snap = memory_region_snapshot_and_clear_dirty(&s->vga.vram, a0, a1 - a0,
                                                   DIRTY_MEMORY_VGA);
     dirty = memory_region_snapshot_get_dirty(&s->vga.vram, snap, a0, a1 - a0);
+    {
+        uint64_t page = qemu_target_page_size();
+        uint64_t blk = page << BITS_PER_LEVEL;
+        uint64_t ram = memory_region_get_ram_addr(&s->vga.vram);
+        uint64_t b0 = QEMU_ALIGN_DOWN(ram + a0, blk);
+        uint64_t b1 = QEMU_ALIGN_UP(ram + a1, blk) - ram;
+
+        b0 = b0 > ram ? b0 - ram : 0;
+        b1 = MIN(b1, s->vga.vram_size);
+        for (uint64_t p = b0; p < b1; p += page) {
+            if ((p < a0 || p >= a1) &&
+                memory_region_snapshot_get_dirty(&s->vga.vram, snap, p, page)) {
+                memory_region_set_dirty(&s->vga.vram, p, page);
+            }
+        }
+    }
     g_free(snap);
     return dirty ? 1 : 0;
 }
@@ -1031,6 +1229,18 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
      * ATI RAVE engine leaves it clear for 16-bit GWorld textures whose
      * top bit is not alpha, e.g. Nanosaur's GPS map). */
     tu->alpha_one = !(fmt & (1u << 6));
+    if (s->tex_alpha) {
+        /*
+         * ALPHA_MASK_ENABLE (bit 28) keeps texels whose alpha is 0 from being
+         * drawn: ATI's RAVE driver sets it for cut-out textures drawn opaque
+         * with Z writes (Bugdom's clover). The mask tests the map's own alpha,
+         * so a cut-out can still blend as opaque. With filtering, a texel
+         * counts as 0 below half the format's alpha step.
+         */
+        tu->alpha_mask = fmt & (1u << 28);
+        tu->mask_below = f == ATI_FMT_ARGB1555 ? 0.5f :
+                         f == ATI_FMT_ARGB4444 ? 0.5f / 15 : 0.5f / 255;
+    }
     swp = swap_code((fmt >> 26) & 3) ^ swap_code(offs & 3) ^
           aperture_swap(s, bpp * 8);
     tu->img.mc = offs & ~31u;
@@ -1083,42 +1293,76 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
     argb_to_float(R(s, PP_BORDER_COLOR_0 + u * 4), tu->border);
     tu->chroma_key = fmt & (1u << 29);
 
-    /* identity and content: a cache entry per (address, layout) */
+    /*
+     * Device-owned LRU slot table: the vCPU thread is the single authority
+     * over slot residency and eviction, so FIFO commands to the GL worker
+     * always keep r->texs[slot] in lockstep with t->tex_slots[slot].
+     */
     {
-        uint64_t key = ((uint64_t)tu->img.mc << 32) ^
-                       ((uint64_t)f << 24) ^ (w << 12) ^ h ^
-                       ((uint64_t)swp << 30) ^ ((uint64_t)levels << 28);
+        ATITexDesc desc = {
+            .mc = tu->img.mc,
+            .pitch = tu->img.pitch,
+            .len = pos,
+            .w = w,
+            .h = h,
+            .fmt = f,
+            .swap = swp,
+            .levels = levels,
+        };
         uint32_t len = pos;
+        uint16_t bucket = tex_desc_bucket(&desc);
+        int16_t idx = tex_hash_find(t, &desc, bucket);
+        bool hit = (idx >= 0);
+        uint64_t vram_off = 0, a0 = 0, a1 = 0;
+        int tracked = tex_vram_dirty(s, tu->img.mc, len, &vram_off, &a0, &a1);
+        ATITexSlot *e;
         uint8_t *data;
         uint32_t hash;
-        /* the address is in the key's high bits: mix before indexing */
-        ATITexCache *c = &t->texc[(key * 0x9E3779B97F4A7C15ULL) >> (64 - TEXC_BITS)];
-        int tracked = tex_vram_dirty(s, tu->img.mc, len);
 
-        if (tracked == 0 && c->valid && c->key == key && c->len == len) {
-            /* VRAM texture not written since it was last read */
-            tu->key = key;
-            tu->gen = c->gen;
-            t->texhits++;
-            return;
+        if (tracked == 1) {
+            /*
+             * DIRTY_MEMORY_VGA was cleared for whole 4 KiB pages [a0, a1);
+             * mark sibling cached textures on those pages non-clean so an
+             * in-place write to a neighbor is not masked.
+             */
+            tex_invalidate_vram_range(t, a0, a1 - a0);
         }
+
+        if (hit) {
+            e = &t->tex_slots[idx];
+            tex_lru_touch(t, idx);
+            if (tracked == 0 && e->vram_clean && e->in_vram &&
+                e->vram_off == vram_off) {
+                /* VRAM texture resident in GL and not written since last read */
+                tu->slot = (uint16_t)idx;
+                tu->key = e->key;
+                tu->gen = e->gen;
+                t->texhits++;
+                return;
+            }
+        } else {
+            idx = tex_alloc_slot(t, &desc, bucket);
+            e = &t->tex_slots[idx];
+        }
+
         data = g_malloc(len);
         ati_mc_rw(s, tu->img.mc, data, len, false);
-        c->len = len;
         /* cheap content hash: guests rewrite textures in place */
         hash = 2166136261u;
         for (uint32_t i = 0; i < len; i += 4) {
             hash = (hash ^ ldl_he_p(data + i)) * 16777619u;
         }
-        tu->key = key;
-        if (!c->valid || c->key != key || c->gen != hash) {
-            c->valid = true;
-            c->key = key;
-            c->gen = hash;
-            ati_glr_texture(t->r, key, hash, tu, data, len);
+        tu->slot = (uint16_t)idx;
+        tu->key = e->key;
+        tu->gen = hash;
+        if (!hit || e->gen != hash) {
+            e->gen = hash;
+            ati_glr_texture(t->r, (uint16_t)idx, e->key, hash, tu, data, len);
             t->texuploads++;
         }
-        tu->gen = hash;
+        e->in_vram = (tracked >= 0);
+        e->vram_off = (tracked >= 0) ? vram_off : 0;
+        e->vram_clean = (tracked >= 0);
         g_free(data);
     }
 }
@@ -2488,13 +2732,14 @@ const char *ati_3d_stats(ATIVGAState *s)
     snprintf(t->stats, sizeof(t->stats), "draws3d=%" PRIu64 " verts3d=%" PRIu64
              " readbacks=%" PRIu64 " target_uploads=%" PRIu64
              " tex_uploads=%" PRIu64 " tex_clean_hits=%" PRIu64
+             " tex_live=%u tex_evictions=%" PRIu64
              " zclears=%" PRIu64 " upload_skips=%" PRIu64
              " rb_2d=%" PRIu64 " rb_status=%" PRIu64 " rb_scanout=%" PRIu64
              " flips=%" PRIu64 " joined=%" PRIu64 " flip_waits=%" PRIu64
              " vb_fetch=%" PRIu64 " vb_idx=%" PRIu64 " gl_fills=%" PRIu64
              " tcl_draws=%" PRIu64 " gl=%s",
              t->draws, t->verts, t->readbacks, t->uploads, t->texuploads,
-             t->texhits, t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
+             t->texhits, t->tex_live, t->tex_evictions, t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
              t->rb_why[ATI_SYNC_STATUS], t->rb_why[ATI_SYNC_VBLANK], t->flips,
              t->readbacks_joined, t->vblank_waits, t->vb_fetch, t->vb_idx,
              t->gl_fills, t->tcl_draws,
@@ -2518,6 +2763,32 @@ const char *ati_3d_gl_info(ATIVGAState *s)
     return s->r3d && s->r3d->r ? s->r3d->gl_info : "";
 }
 
+void ati_3d_tex_reset(ATIVGAState *s)
+{
+    ATI3DState *t = s->r3d;
+
+    if (!t) {
+        return;
+    }
+    tex_cache_init(t);
+    if (t->r) {
+        ati_glr_tex_reset(t->r);
+    }
+}
+
+void ati_3d_exit(ATIVGAState *s)
+{
+    ATI3DState *t = s->r3d;
+
+    if (!t) {
+        return;
+    }
+    ati_3d_tex_reset(s);
+    if (t->r) {
+        ati_glr_finish(t->r);
+    }
+}
+
 void ati_3d_init(ATIVGAState *s)
 {
     ATI3DState *t = g_new0(ATI3DState, 1);
@@ -2525,6 +2796,7 @@ void ati_3d_init(ATIVGAState *s)
     /* ClassicMac's switch, and RetroBoot's, which is kept */
     static const char *const knobs[] = { "CLASSICMAC_ATI_3D", "RETROBOOT_ATI_3D" };
 
+    tex_cache_init(t);
     s->r3d = t;
     for (size_t i = 0; i < ARRAY_SIZE(knobs); i++) {
         const char *env = getenv(knobs[i]);

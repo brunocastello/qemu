@@ -19,6 +19,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* bounded GL texture slot count shared between device and GL thread */
+#define ATI_TEX_SLOTS 1024
+
 /* canonical vertex: window-space position plus everything interpolated */
 typedef struct ATIVertex {
     float x, y, z, rhw;        /* window x/y in pixels, z in [0,1], 1/w (signed after TCL) */
@@ -55,10 +58,13 @@ typedef struct ATITexUnit {
     uint16_t wrap_s, wrap_t;           /* GL enums */
     float lod_bias;
     float border[4];
-    uint64_t key;              /* identity of the uploaded texture */
+    uint64_t key;              /* unique residency identity */
     uint32_t gen;              /* content generation */
+    uint16_t slot;             /* device-assigned GL slot [0, ATI_TEX_SLOTS) */
     bool chroma_key;
     bool alpha_one;            /* PP_TXFORMAT ALPHA_IN_MAP clear: texel alpha = 1 */
+    bool alpha_mask;           /* texels whose alpha is 0 are not drawn */
+    float mask_below;          /* the mask's threshold on filtered alpha */
 } ATITexUnit;
 
 typedef struct ATIStage {
@@ -114,10 +120,10 @@ typedef struct ATIRenderer ATIRenderer;
 ATIRenderer *ati_glr_new(char *info, size_t infolen);
 void ati_glr_draw(ATIRenderer *r, const ATIDrawState *st, uint16_t prim,
                   const ATIVertex *v, unsigned nv);
-/* make the texture identified by key current with these bytes (copied) */
-void ati_glr_texture(ATIRenderer *r, uint64_t key, uint32_t gen,
+/* make the texture in slot current with these bytes (copied) */
+void ati_glr_texture(ATIRenderer *r, uint16_t slot, uint64_t key, uint32_t gen,
                      const ATITexUnit *t, const uint8_t *data, size_t len);
-bool ati_glr_texture_known(ATIRenderer *r, uint64_t key, uint32_t gen);
+void ati_glr_tex_reset(ATIRenderer *r);
 /* render-target content from guest memory (bytes in guest layout) */
 void ati_glr_target_upload(ATIRenderer *r, const ATIImage *img,
                            const uint8_t *data);

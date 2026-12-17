@@ -30,7 +30,6 @@
 #include "trace.h"
 
 #define MAX_TARGETS 32
-#define MAX_TEXTURES 1024
 #define TARGET_H 2048
 
 typedef struct GLRTarget {
@@ -50,13 +49,13 @@ typedef struct GLRTexture {
     uint32_t gen;
     GLuint tex;
     uint16_t w, h;
-    uint64_t lru;
+    uint8_t levels;
     /* sampler state last applied */
     uint16_t min, mag, ws, wt;
 } GLRTexture;
 
 enum { CMD_DRAW, CMD_TEX, CMD_UPLOAD, CMD_READ, CMD_CLEARZ, CMD_FINISH, CMD_READ_ASYNC,
-       CMD_FILL };
+       CMD_FILL, CMD_TEX_RESET };
 
 typedef struct GLRCmd {
     int kind;
@@ -67,6 +66,7 @@ typedef struct GLRCmd {
     ATIVertex *v;
     ATIImage img;
     ATITexUnit tu;
+    uint16_t slot;
     uint64_t key;
     uint32_t gen;
     uint8_t *data;
@@ -96,9 +96,10 @@ struct ATIRenderer {
     ATIGL gl;
     GLuint prog, vao, vbo;
     GLint u_fbsize, u_tcl, u_stage_c, u_stage_a, u_tfactor, u_stage_en, u_tex_en,
-          u_tex[3], u_alpha, u_alpharef, u_fog, u_fogcol, u_flags, u_solid;
+          u_tex[3], u_alpha, u_alpharef, u_fog, u_fogcol, u_flags, u_solid,
+          u_amask;
     GLRTarget targets[MAX_TARGETS];
-    GLRTexture texs[MAX_TEXTURES];
+    GLRTexture texs[ATI_TEX_SLOTS];
     uint64_t tick;
     GLRTarget *bound;
     uint32_t bound_depth;
@@ -483,6 +484,7 @@ static const char *fs_src =
     "uniform vec4 tfactor[3];\n"
     "uniform int stage_en;\n"
     "uniform int tex_en;\n"
+    "uniform vec4 amask;\n"         /* per unit: ALPHA_MASK threshold, 0 off */
     "uniform ivec4 alpha;\n"        /* func (0..7), enabled */
     "uniform vec4 alpha_ref;\n"
     "uniform ivec4 fog;\n"          /* enabled, source */
@@ -548,6 +550,7 @@ static const char *fs_src =
     "  T[0] = (tex_en & 1) != 0 ? sampleu(0, v_t0) : vec4(0.0);\n"
     "  T[1] = (tex_en & 2) != 0 ? sampleu(1, v_t1) : vec4(0.0);\n"
     "  T[2] = (tex_en & 4) != 0 ? sampleu(2, v_t2) : vec4(0.0);\n"
+    "  if (T[0].a < amask.x || T[1].a < amask.y || T[2].a < amask.z) discard;\n"
     "  if ((tex_en & 17) == 17) T[0].a = 1.0;\n"   /* ALPHA_IN_MAP clear */
     "  if ((tex_en & 34) == 34) T[1].a = 1.0;\n"
     "  if ((tex_en & 68) == 68) T[2].a = 1.0;\n"
@@ -643,6 +646,7 @@ static bool glr_program(ATIRenderer *r)
     r->u_fogcol = gl->GetUniformLocation(r->prog, "fogcol");
     r->u_flags = gl->GetUniformLocation(r->prog, "flags");
     r->u_solid = gl->GetUniformLocation(r->prog, "solid");
+    r->u_amask = gl->GetUniformLocation(r->prog, "amask");
     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex0"), 0);
     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex1"), 1);
     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex2"), 2);
@@ -844,47 +848,47 @@ static void glr_clearz(ATIRenderer *r, GLRCmd *c)
  * Textures
  */
 
-static GLRTexture *glr_tex_find(ATIRenderer *r, uint64_t key)
+static void glr_tex_reset(ATIRenderer *r)
 {
-    for (int i = 0; i < MAX_TEXTURES; i++) {
-        if (r->texs[i].used && r->texs[i].key == key) {
-            r->texs[i].lru = ++r->tick;
-            return &r->texs[i];
+    ATIGL *gl = &r->gl;
+
+    for (int i = 0; i < ATI_TEX_SLOTS; i++) {
+        if (r->texs[i].tex) {
+            gl->DeleteTextures(1, &r->texs[i].tex);
         }
     }
-    return NULL;
+    memset(r->texs, 0, sizeof(r->texs));
 }
 
 static void glr_tex(ATIRenderer *r, GLRCmd *c)
 {
     ATIGL *gl = &r->gl;
-    GLRTexture *t = glr_tex_find(r, c->key);
     const ATITexUnit *u = &c->tu;
+    GLRTexture *t;
 
-    if (!t) {
-        GLRTexture *victim = &r->texs[0];
-        for (int i = 0; i < MAX_TEXTURES; i++) {
-            if (!r->texs[i].used) {
-                victim = &r->texs[i];
-                break;
-            }
-            if (r->texs[i].lru < victim->lru) {
-                victim = &r->texs[i];
-            }
-        }
-        t = victim;
-        if (t->used) {
-            gl->DeleteTextures(1, &t->tex);
-        }
-        memset(t, 0, sizeof(*t));
-        t->used = true;
-        t->key = c->key;
-        gl->GenTextures(1, &t->tex);
+    if (c->slot >= ATI_TEX_SLOTS) {
+        return;
     }
+    t = &r->texs[c->slot];
+    if (t->tex && (!t->used || t->key != c->key ||
+                   t->w != u->img.w || t->h != u->img.h ||
+                   t->levels != u->levels)) {
+        gl->DeleteTextures(1, &t->tex);
+        t->tex = 0;
+    }
+    if (!t->tex) {
+        memset(t, 0, sizeof(*t));
+        gl->GenTextures(1, &t->tex);
+        if (!t->tex) {
+            return;
+        }
+    }
+    t->used = true;
+    t->key = c->key;
     t->gen = c->gen;
-    t->lru = ++r->tick;
     t->w = u->img.w;
     t->h = u->img.h;
+    t->levels = u->levels;
     gl->ActiveTexture(GL_TEXTURE0);
     gl->BindTexture(GL_TEXTURE_2D, t->tex);
     gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -905,18 +909,19 @@ static void glr_tex(ATIRenderer *r, GLRCmd *c)
         g_free(rgba);
     }
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, u->levels - 1);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL,
+                      u->levels ? u->levels - 1 : 0);
     t->min = t->mag = t->ws = t->wt = 0;
 }
 
 static void glr_tex_bind(ATIRenderer *r, int unit, const ATITexUnit *u)
 {
     ATIGL *gl = &r->gl;
-    GLRTexture *t = glr_tex_find(r, u->key);
+    GLRTexture *t = (u->slot < ATI_TEX_SLOTS) ? &r->texs[u->slot] : NULL;
     uint16_t min = u->min_filter;
 
     gl->ActiveTexture(GL_TEXTURE0 + unit);
-    if (!t) {
+    if (!t || !t->used || !t->tex || t->key != u->key) {
         gl->BindTexture(GL_TEXTURE_2D, 0);
         return;
     }
@@ -1050,6 +1055,16 @@ static void glr_draw(ATIRenderer *r, GLRCmd *c)
         gl->Uniform4iv(r->u_flags, 1, fl);
         gl->Uniform4fv(r->u_solid, 1, st->solid);
     }
+    {
+        GLfloat am[4] = { 0, 0, 0, 0 };
+
+        for (int u = 0; u < 3; u++) {
+            if ((st->tex_enable & (1 << u)) && st->tex[u].alpha_mask) {
+                am[u] = st->tex[u].mask_below;
+            }
+        }
+        gl->Uniform4fv(r->u_amask, 1, am);
+    }
     gl->BindBuffer(GL_ARRAY_BUFFER, r->vbo);
     gl->BufferData(GL_ARRAY_BUFFER, c->nv * sizeof(ATIVertex), c->v,
                    GL_STREAM_DRAW);
@@ -1104,6 +1119,9 @@ static void *glr_thread(void *opaque)
             break;
         case CMD_FILL:
             glr_fill(r, c);
+            break;
+        case CMD_TEX_RESET:
+            glr_tex_reset(r);
             break;
         case CMD_FINISH:
             r->gl.Finish();
@@ -1227,17 +1245,26 @@ void ati_glr_draw(ATIRenderer *r, const ATIDrawState *st, uint16_t prim,
     glr_push(r, c);
 }
 
-void ati_glr_texture(ATIRenderer *r, uint64_t key, uint32_t gen,
+void ati_glr_texture(ATIRenderer *r, uint16_t slot, uint64_t key, uint32_t gen,
                      const ATITexUnit *t, const uint8_t *data, size_t len)
 {
     GLRCmd *c = g_new0(GLRCmd, 1);
 
     c->kind = CMD_TEX;
+    c->slot = slot;
     c->key = key;
     c->gen = gen;
     c->tu = *t;
     c->data = g_memdup2(data, len);
     c->len = len;
+    glr_push(r, c);
+}
+
+void ati_glr_tex_reset(ATIRenderer *r)
+{
+    GLRCmd *c = g_new0(GLRCmd, 1);
+
+    c->kind = CMD_TEX_RESET;
     glr_push(r, c);
 }
 
