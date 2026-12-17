@@ -36,7 +36,7 @@ except through the rig log lines quoted in PLAN.md.
 | `SE_TCL_STATE_FLUSH` | 0x2284 | written before vector loads by the DRM |
 | `SE_VPORT_XSCALE ... ZOFFSET` | 0x1d98..0x1dac | viewport scale/offset (floats) |
 | `SE_CNTL` | 0x1c4c | bit 24 `VPORT_XY_XFORM_ENABLE`, bit 25 `VPORT_Z_XFORM_ENABLE`, bit 27 pixel centre (OGL) |
-| `SE_COORD_FMT` | 0x1c50 | bit 0/1 XY/Z pre-multiplied by 1/W0, bit 16 `W0_IS_NOT_1_OVER_W0`, ST pre-mult bits 17/19/21/23 |
+| `SE_COORD_FMT` | 0x1c50 | bit 0/1 XY/Z pre-multiplied by 1/W0, bit 16 `W0_IS_NOT_1_OVER_W0`, ST0-2 in texels (`NONPARAMETRIC`, with a NON_POWER2 texture) bits 8/9/10, ST pre-mult bits 17/19/21/23 |
 | `SE_CNTL_STATUS` | 0x2140 | bit 8 `TCL_BYPASS`, [1:0] vertex-array byte swap |
 | `SE_VF_CNTL` / packet word | 0x2084 | bit 9 `TCL_ENABLE` (per primitive), bit 6 colour order RGBA |
 
