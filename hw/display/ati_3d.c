@@ -1988,6 +1988,18 @@ static void decode_vertex(ATIVGAState *s, uint32_t f, const uint32_t *d,
                 v->tc[u][2] /= v->rhw;
             }
         }
+        /*
+         * VTX_STn_NONPARAMETRIC with a NON_POWER2 texture: the coordinates
+         * are in texels, the shader wants 0..1.  Mac OS 9's ATI driver
+         * draws QuickTime pictures this way.
+         */
+        if (coord & (1u << (8 + u)) &&
+            R(s, PP_TXFORMAT_0 + u * PP_TEX_STRIDE) & (1u << 7)) {
+            uint32_t sz = R(s, PP_TEX_SIZE_0 + u * PP_TEX_NPOT_STRIDE);
+
+            v->tc[u][0] /= (sz & 0x7ff) + 1;
+            v->tc[u][1] /= ((sz >> 16) & 0x7ff) + 1;
+        }
     }
     /* viewport transform when enabled, after the division by w */
     if (se & (1 << 24)) {
@@ -2018,20 +2030,25 @@ static unsigned expand_prim(unsigned type, const ATIVertex *in, unsigned n,
     case 6: *glprim = 0x0005; *out = (ATIVertex *)in; return n;  /* strip */
     case 12: *glprim = 0x0002; *out = (ATIVertex *)in; return n; /* loop */
     case 15: *glprim = 0x0006; *out = (ATIVertex *)in; return n; /* polygon */
-    case 8:     /* rect list: v0 v1 v2 give three corners, v3 = v1+v2-v0 */
+    case 8:
+        /*
+         * Rect list: three corners in order around the rectangle, as
+         * xf86-video-ati and Mac OS 9's ATI driver send them; the fourth
+         * completes the parallelogram opposite v1: v3 = v0 + v2 - v1.
+         */
         o = g_new(ATIVertex, n / 3 * 6);
         for (unsigned i = 0; i + 2 < n; i += 3) {
             ATIVertex v3 = in[i + 2];
-            v3.x = in[i + 1].x + in[i + 2].x - in[i].x;
-            v3.y = in[i + 1].y + in[i + 2].y - in[i].y;
+            v3.x = in[i].x + in[i + 2].x - in[i + 1].x;
+            v3.y = in[i].y + in[i + 2].y - in[i + 1].y;
             for (int c = 0; c < 3; c++) {
-                v3.tc[c][0] = in[i + 1].tc[c][0] + in[i + 2].tc[c][0] -
-                              in[i].tc[c][0];
-                v3.tc[c][1] = in[i + 1].tc[c][1] + in[i + 2].tc[c][1] -
-                              in[i].tc[c][1];
+                v3.tc[c][0] = in[i].tc[c][0] + in[i + 2].tc[c][0] -
+                              in[i + 1].tc[c][0];
+                v3.tc[c][1] = in[i].tc[c][1] + in[i + 2].tc[c][1] -
+                              in[i + 1].tc[c][1];
             }
             o[k++] = in[i]; o[k++] = in[i + 1]; o[k++] = in[i + 2];
-            o[k++] = in[i + 1]; o[k++] = v3; o[k++] = in[i + 2];
+            o[k++] = in[i]; o[k++] = in[i + 2]; o[k++] = v3;
         }
         *glprim = 0x0004;
         *out = o;
