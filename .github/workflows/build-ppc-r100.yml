@@ -4,7 +4,7 @@ on:
     inputs:
       runner: { description: 'runner label', default: 'macos-26' }
   push:
-    branches: [os9-r100]
+    branches: [os9-r100, r100-speed]
     paths-ignore:
       - 'roms/openbios-ati-r100/**'
       - '.github/workflows/build-openbios-r100.yml'
