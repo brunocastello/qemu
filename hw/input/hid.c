@@ -457,10 +457,9 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         if (hs->extra_controls && len > l) {
             buf[l++] = horizontal;
         }
-        if (hs->tip_pressure && len > l + 2) {
-            buf[l++] = 0x01;                                   /* in range */
-            buf[l++] = (e->buttons_state & 0x01) ? 0xff : 0;   /* 16-bit LE */
-            buf[l++] = 0;
+        if (hs->tip_pressure && len > l) {
+            /* bit 0: in range, bit 1: tip pressure (left button) */
+            buf[l++] = 0x01 | ((e->buttons_state & 0x01) ? 0x02 : 0);
         }
         break;
 

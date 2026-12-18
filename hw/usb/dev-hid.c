@@ -55,7 +55,6 @@ struct USBHIDState {
     uint8_t tablet_hid[2][9];
     USBDescOther tablet_other[2];
     USBDescIface tablet_iface[2];
-    USBDescEndpoint tablet_ep[2];
     USBDescConfig tablet_conf[2];
     USBDescDevice tablet_device[2];
     USBDesc tablet_desc[2];
@@ -563,34 +562,28 @@ static const uint8_t qemu_tablet_hid_pan[] = {
  * only the first dab.
  */
 /*
- * Tip pressure: 0 in the air, 255 with the left button down. Mac OS X
- * treats the lowest 15% of the logical range as a dead zone: Mavericks and
- * later saturate below it, but Snow Leopard's IOHIDEventDriver subtracts the
- * raised minimum unsigned, so a value under it becomes a huge pressure while
- * hovering. A logical minimum of -45 puts the dead zone exactly below 0
- * (-45 + 15% of 300 = 0), so both read 0 in the air and full pressure down.
- * In Range, always set, makes Mac OS X announce the pen once (a tablet
- * proximity event with its device ID): apps such as Photoshop ignore the
- * tablet data of a device that never came into proximity.
+ * In Range and Tip Pressure, one bit each. In Range, always set, makes Mac
+ * OS X announce the pen once (a tablet proximity event with its device ID):
+ * apps such as Photoshop ignore the tablet data of a device that never came
+ * into proximity. The pressure is all or nothing (left button), so its
+ * logical range is 0..1: Mac OS X raises the minimum by 15% of the range
+ * (Snow Leopard, subtracting unsigned) or saturates 7.5% at each end
+ * (Mavericks and later), and of a range of 1 both are 0, so both read no
+ * pressure in the air and full pressure down. A wider range left Snow
+ * Leopard with a huge pressure in the air or Mavericks with 15%.
  */
 static const uint8_t qemu_tablet_hid_pressure[] = {
     0x05, 0x0d,		/*     Usage Page (Digitizer) */
     0x09, 0x32,		/*     Usage (In Range) */
+    0x09, 0x30,		/*     Usage (Tip Pressure) */
     0x15, 0x00,		/*     Logical Minimum (0) */
     0x25, 0x01,		/*     Logical Maximum (1) */
     0x75, 0x01,		/*     Report Size (1) */
-    0x95, 0x01,		/*     Report Count (1) */
+    0x95, 0x02,		/*     Report Count (2) */
     0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
-    0x75, 0x07,		/*     Report Size (7) */
+    0x75, 0x06,		/*     Report Size (6) */
+    0x95, 0x01,		/*     Report Count (1) */
     0x81, 0x01,		/*     Input (Constant) */
-    0x09, 0x30,		/*     Usage (Tip Pressure) */
-    0x16, 0xd3, 0xff,	/*     Logical Minimum (-45) */
-    0x26, 0xff, 0x00,	/*     Logical Maximum (0xff) */
-    0x35, 0x00,		/*     Physical Minimum (same as logical) */
-    0x45, 0x00,		/*     Physical Maximum (same as logical) */
-    0x75, 0x10,		/*     Report Size (16) */
-    0x95, 0x01,		/*     Report Count (1) */
-    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
 };
 
 static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
@@ -844,13 +837,6 @@ static void usb_tablet_build_desc(USBHIDState *s)
         s->tablet_other[i].data = s->tablet_hid[i];
         s->tablet_iface[i] = *iface;
         s->tablet_iface[i].descs = &s->tablet_other[i];
-        /* a report longer than the stock 8 bytes needs a larger packet */
-        assert(iface->bNumEndpoints == 1);
-        s->tablet_ep[i] = iface->eps[0];
-        if (6 + s->extra_controls + 3 * s->tip_pressure > 8) {
-            s->tablet_ep[i].wMaxPacketSize = 16;
-        }
-        s->tablet_iface[i].eps = &s->tablet_ep[i];
         s->tablet_conf[i] = *conf;
         s->tablet_conf[i].ifs = &s->tablet_iface[i];
         s->tablet_device[i] = *devices[i];
