@@ -569,9 +569,20 @@ static const uint8_t qemu_tablet_hid_pan[] = {
  * raised minimum unsigned, so a value under it becomes a huge pressure while
  * hovering. A logical minimum of -45 puts the dead zone exactly below 0
  * (-45 + 15% of 300 = 0), so both read 0 in the air and full pressure down.
+ * In Range, always set, makes Mac OS X announce the pen once (a tablet
+ * proximity event with its device ID): apps such as Photoshop ignore the
+ * tablet data of a device that never came into proximity.
  */
 static const uint8_t qemu_tablet_hid_pressure[] = {
     0x05, 0x0d,		/*     Usage Page (Digitizer) */
+    0x09, 0x32,		/*     Usage (In Range) */
+    0x15, 0x00,		/*     Logical Minimum (0) */
+    0x25, 0x01,		/*     Logical Maximum (1) */
+    0x75, 0x01,		/*     Report Size (1) */
+    0x95, 0x01,		/*     Report Count (1) */
+    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+    0x75, 0x07,		/*     Report Size (7) */
+    0x81, 0x01,		/*     Input (Constant) */
     0x09, 0x30,		/*     Usage (Tip Pressure) */
     0x16, 0xd3, 0xff,	/*     Logical Minimum (-45) */
     0x26, 0xff, 0x00,	/*     Logical Maximum (0xff) */
@@ -836,7 +847,7 @@ static void usb_tablet_build_desc(USBHIDState *s)
         /* a report longer than the stock 8 bytes needs a larger packet */
         assert(iface->bNumEndpoints == 1);
         s->tablet_ep[i] = iface->eps[0];
-        if (6 + s->extra_controls + 2 * s->tip_pressure > 8) {
+        if (6 + s->extra_controls + 3 * s->tip_pressure > 8) {
             s->tablet_ep[i].wMaxPacketSize = 16;
         }
         s->tablet_iface[i].eps = &s->tablet_ep[i];
