@@ -22,6 +22,8 @@ typedef void (*HIDEventFunc)(HIDState *s);
 typedef struct HIDMouseState {
     HIDPointerEvent queue[QUEUE_LENGTH];
     int mouse_grabbed;
+    /* Separate optional migration subsection: preserve the old queue ABI. */
+    int32_t horizontal[QUEUE_LENGTH];
 } HIDMouseState;
 
 typedef struct HIDKeyboardState {
@@ -58,6 +60,11 @@ struct HIDState {
      * while the left button is down (pen tip on the surface), 0 otherwise.
      */
     bool tip_pressure;
+    /*
+     * Tablets only (VirtualIntelMac's tablet): five buttons (side and extra)
+     * and a horizontal wheel, HID Consumer AC Pan, after the vertical one.
+     */
+    bool extra_controls;
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);
