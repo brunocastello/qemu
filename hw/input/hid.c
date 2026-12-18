@@ -438,6 +438,9 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         if (len > l) {
             buf[l++] = dz;
         }
+        if (hs->tip_pressure && len > l) {
+            buf[l++] = (e->buttons_state & 0x01) ? 0xff : 0;
+        }
         break;
 
     default:

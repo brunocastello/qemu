@@ -53,6 +53,11 @@ struct HIDState {
      * centre, so abs-scale=11775 puts its cursor under the host pointer.
      */
     uint32_t abs_scale;
+    /*
+     * Tablets only: the report ends with a Digitizer Tip Pressure byte, full
+     * while the left button is down (pen tip on the surface), 0 otherwise.
+     */
+    bool tip_pressure;
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);
