@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "internal.h"
 #include "exec/helper-proto.h"
+#include "accel/tcg/getpc.h"
 #include "hw/boards.h"
 #include "host-video.h"
 
