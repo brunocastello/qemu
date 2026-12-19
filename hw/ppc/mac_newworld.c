@@ -70,6 +70,7 @@
 #include "elf.h"
 #include "qemu/error-report.h"
 #include "system/kvm.h"
+#include "system/tcg.h"
 #include "system/reset.h"
 #include "kvm_ppc.h"
 #include "hw/usb.h"
@@ -109,6 +110,7 @@ struct Core99MachineState {
     Core99ViaConfig via_config;
     bool osx_nvram;         /* NVRAM layout Mac OS X can read (osx-nvram) */
     uint32_t cpu_mhz;       /* CPU speed reported to the guest, not emulated */
+    bool host_video;        /* H.264 decoding on the host (host-video) */
 };
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
@@ -169,6 +171,7 @@ static void ppc_core99_init(MachineState *machine)
     for (i = 0; i < machine->smp.cpus; i++) {
         cpu = POWERPC_CPU(cpu_create(machine->cpu_type));
         env = &cpu->env;
+        cpu->host_video = core99_machine->host_video && tcg_enabled();
 
         /* Set time-base frequency to 100 Mhz */
         cpu_ppc_tb_init(env, TBFREQ);
@@ -624,6 +627,16 @@ static void core99_set_osx_nvram(Object *obj, bool value, Error **errp)
     CORE99_MACHINE(obj)->osx_nvram = value;
 }
 
+static bool core99_get_host_video(Object *obj, Error **errp)
+{
+    return CORE99_MACHINE(obj)->host_video;
+}
+
+static void core99_set_host_video(Object *obj, bool value, Error **errp)
+{
+    CORE99_MACHINE(obj)->host_video = value;
+}
+
 static void core99_machine_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -641,6 +654,11 @@ static void core99_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "osx-nvram",
         "NVRAM layout Mac OS X can read (needed by nvram and bless, so by "
         "the last step of an install); changes the saved-state layout");
+    object_class_property_add_bool(oc, "host-video", core99_get_host_video,
+                                   core99_set_host_video);
+    object_class_property_set_description(oc, "host-video",
+        "H.264 decoding on the host (VideoToolbox) for the Mac OS X guest "
+        "kit's QuickTime component (TCG only)");
     mc->init = ppc_core99_init;
     mc->block_default_type = IF_IDE;
     /* SMP is not supported currently */
