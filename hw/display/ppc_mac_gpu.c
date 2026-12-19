@@ -10420,14 +10420,14 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
     case R200_CONFIG_APER_1_BASE:
         if (s->r300) {
             val = (pci_default_read_config(&s->pci, PCI_BASE_ADDRESS_0, 4) &
-                   ~0xFU) + (uint32_t)s->vram_size;
+                   ~0xFU) + (uint32_t)s->r300_aper;
             break;
         }
         val = pci_default_read_config(&s->pci,
                                       PCI_BASE_ADDRESS_1, 4) & ~0x3U;
         break;
     case R200_CONFIG_APER_SIZE:
-        val = s->r300 ? (uint32_t)s->vram_size : s->regs.config_memsize;
+        val = s->r300 ? (uint32_t)s->r300_aper : s->regs.config_memsize;
         break;
     case R200_CONFIG_REG_1_BASE:
         val = pci_default_read_config(&s->pci,
@@ -12641,7 +12641,7 @@ static void r300_surfwatch_update(PPCMacGPUState *s)
         object_unparent(OBJECT(&s->r300_watch));
         s->r300_watch_on = false;
     }
-    if (hi > lo && hi < s->vram_size) {
+    if (hi > lo && hi < s->r300_aper) {
         memory_region_init_io(&s->r300_watch, OBJECT(s), &r300_watch_ops, s,
                               "ppc-mac-gpu-surfwatch", hi - lo + 1);
         memory_region_add_subregion_overlap(&s->vram_bar, lo, &s->r300_watch, 10);
@@ -12925,13 +12925,22 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
                                s->vram_size, &error_fatal);
     }
     if (s->r300) {
-        /* Two apertures onto VRAM, as on a real Radeon (see r300_ap1_ops). */
+        /*
+         * Two apertures onto VRAM, as on a real Radeon (see r300_ap1_ops).
+         * Each is at most 128 MB, as on real 256 MB R3xx/R4xx cards
+         * (CONFIG_APER_SIZE 128 MB, a 256 MB BAR): beyond that VRAM is the
+         * GPU's alone.  A 512 MB BAR for 256 MB of VRAM made Leopard's
+         * ATIRadeon9700 panic at boot (store through a NULL register map).
+         */
+        s->r300_aper = MIN(s->vram_size, 128 * MiB);
         memory_region_init(&s->vram_bar, obj, "ppc-mac-gpu-vram-bar",
-                           2 * s->vram_size);
-        memory_region_add_subregion(&s->vram_bar, 0, &s->vram);
+                           2 * s->r300_aper);
+        memory_region_init_alias(&s->vram_ap0, obj, "ppc-mac-gpu-vram-ap0",
+                                 &s->vram, 0, s->r300_aper);
+        memory_region_add_subregion(&s->vram_bar, 0, &s->vram_ap0);
         memory_region_init_io(&s->vram_ap1, obj, &r300_ap1_ops, s,
-                              "ppc-mac-gpu-vram-ap1", s->vram_size);
-        memory_region_add_subregion(&s->vram_bar, s->vram_size, &s->vram_ap1);
+                              "ppc-mac-gpu-vram-ap1", s->r300_aper);
+        memory_region_add_subregion(&s->vram_bar, s->r300_aper, &s->vram_ap1);
         pci_register_bar(dev, PPC_MAC_GPU_VRAM_BAR,
                          PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram_bar);
     } else {
