@@ -1468,6 +1468,8 @@ struct ArchCPU {
     void *machine_data;
     int32_t node_id; /* NUMA node this CPU belongs to */
     PPCHash64Options *hash64_opts;
+    /* translate host-video.h's PTA_INSN (set by mac99's host-video) */
+    bool host_video;
 
     /* Those resources are used only during code translation */
     /* opcode handlers */
