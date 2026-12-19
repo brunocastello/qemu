@@ -390,6 +390,31 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     index = (hs->n ? hs->head : hs->head - 1);
     e = &hs->ptr.queue[index & QUEUE_MASK];
 
+    /*
+     * A pen comes into range before its tip touches. Mac OS X announces a
+     * tablet (a proximity event with its device ID) only when In Range
+     * changes, and Photoshop ignores the tablet data of a device it has not
+     * seen come into proximity since it started. So before each press, report
+     * the pen out of range once, at the same place and without buttons; the
+     * press itself, left in the queue, follows in range.
+     */
+    if (hs->kind == HID_TABLET && hs->tip_pressure && len > 6 + hs->extra_controls &&
+        (e->buttons_state & 0x01) && !hs->tip_down && !hs->tip_approach) {
+        hs->tip_approach = true;
+        l = 0;
+        buf[l++] = 0;
+        buf[l++] = e->xdx & 0xff;
+        buf[l++] = e->xdx >> 8;
+        buf[l++] = e->ydy & 0xff;
+        buf[l++] = e->ydy >> 8;
+        buf[l++] = 0;
+        if (hs->extra_controls) {
+            buf[l++] = 0;
+        }
+        buf[l++] = 0;                       /* out of range, no tip */
+        return l;
+    }
+
     if (hs->kind == HID_MOUSE) {
         dx = int_clamp(e->xdx, -127, 127);
         dy = int_clamp(e->ydy, -127, 127);
@@ -459,7 +484,9 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         }
         if (hs->tip_pressure && len > l) {
             /* bit 0: in range, bit 1: tip pressure (left button) */
-            buf[l++] = 0x01 | ((e->buttons_state & 0x01) ? 0x02 : 0);
+            hs->tip_down = e->buttons_state & 0x01;
+            hs->tip_approach = false;
+            buf[l++] = 0x01 | (hs->tip_down ? 0x02 : 0);
         }
         break;
 
@@ -529,6 +556,8 @@ void hid_reset(HIDState *hs)
     case HID_TABLET:
         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
         memset(hs->ptr.horizontal, 0, sizeof(hs->ptr.horizontal));
+        hs->tip_down = false;
+        hs->tip_approach = false;
         break;
     }
     hs->head = 0;

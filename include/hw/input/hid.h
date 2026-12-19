@@ -56,10 +56,14 @@ struct HIDState {
      */
     uint32_t abs_scale;
     /*
-     * Tablets only: the report ends with a Digitizer Tip Pressure byte, full
-     * while the left button is down (pen tip on the surface), 0 otherwise.
+     * Tablets only: the report ends with Digitizer In Range and Tip Pressure
+     * bits; the tip is down while the left button is. tip_down is the tip
+     * state last reported, tip_approach is set once the pen has been brought
+     * into range for the press now pending.
      */
     bool tip_pressure;
+    bool tip_down;
+    bool tip_approach;
     /*
      * Tablets only (VirtualIntelMac's tablet): five buttons (side and extra)
      * and a horizontal wheel, HID Consumer AC Pan, after the vertical one.
