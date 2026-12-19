@@ -658,8 +658,10 @@ struct PPCMacGPUState {
 
     /* Memory regions */
     MemoryRegion vram;          /* BAR0: VRAM aperture */
-    MemoryRegion vram_bar;      /* r300: BAR0 = aperture 0 (vram) + aperture 1 */
+    MemoryRegion vram_bar;      /* r300: BAR0 = aperture 0 + aperture 1 */
+    MemoryRegion vram_ap0;      /* r300: aperture 0, the first r300_aper bytes of vram */
     MemoryRegion vram_ap1;      /* r300: aperture 1, byte-swapping view of vram */
+    uint64_t r300_aper;         /* r300: CONFIG_APER_SIZE, VRAM up to 128 MB */
     uint32_t r300_surf[32];     /* r300: SURFACE0..7 regs (0x0B00 + 4*i) */
     MemoryRegion r300_watch;    /* $R300_SURFWATCH: logs CPU access to surface 0 */
     bool r300_watch_on;
