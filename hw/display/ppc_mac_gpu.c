@@ -4521,7 +4521,15 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
         }
     }
 
-    mc_vram_write32(s, vram, linear_addr, val);
+    /*
+     * A HOST_DATA register write is a value (the register block is
+     * little-endian, like the card), while mc_vram_write32 stores raw
+     * bytes and VRAM holds pixels as the CPU sees them, big-endian (as
+     * fill_vram_px stores a fill colour).  Stored as it came, Leopard's
+     * PowerFox toolbar (ARGB words through HOST_DATA) landed byte-reversed
+     * and its alpha showed in blue.
+     */
+    mc_vram_write32(s, vram, linear_addr, cpu_to_be32(val));
 
     /* Advance cursor: left-to-right, then next row */
     s->host_data_cur_x++;
