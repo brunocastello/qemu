@@ -3451,14 +3451,6 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                      pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
                      pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
                      (c0 == 1 || c0 == 3), c0);
-        FILE *dl = r300_drawlog();
-        if (dl) {
-            fprintf(dl, "E note rt=%08x pitch=%u h=%u bpp=%u e=%u outfmt=%08x "
-                    "cpitch=%08x blend=%08x\n", pkt.rt_gpu_addr, pkt.rt_pitch,
-                    pkt.rt_height, pkt.rt_bpp, pkt.uniforms.rt_endian,
-                    r300_reg(s->r3, 0x46A4), r300_reg(s->r3, 0x4E38),
-                    r300_reg(s->r3, 0x4E04));
-        }
     }
     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
         R300TexDesc *td = &pkt.tex[t];
@@ -3476,18 +3468,8 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                 (pkt.uniforms.tex_swz[t][0] == 0 ||
                  pkt.uniforms.tex_swz[t][0] == 2)) {
                 uint8_t c0 = r300_e0_has(s, td->gpu_addr);
-                bool flip = (c0 == 1 && pkt.uniforms.tex_swz[t][0] == 0) ||
-                            (c0 == 3 && pkt.uniforms.tex_swz[t][0] == 2);
-                FILE *dl = r300_drawlog();
-                if (dl && c0) {
-                    const uint32_t *z = pkt.uniforms.tex_swz[t];
-                    fprintf(dl, "E tex t%d=%08x %ux%u pitch=%u fmt=%x end=%u "
-                            "swz=%u%u%u%u c0=%u flip=%d rt=%08x\n", t,
-                            td->gpu_addr, td->width, td->height,
-                            td->pitch_bytes, td->format, td->endian, z[0],
-                            z[1], z[2], z[3], c0, flip, pkt.rt_gpu_addr);
-                }
-                if (flip) {
+                if ((c0 == 1 && pkt.uniforms.tex_swz[t][0] == 0) ||
+                    (c0 == 3 && pkt.uniforms.tex_swz[t][0] == 2)) {
                     pkt.uniforms.tex_info[t][1] ^= 1;
                 }
             }
