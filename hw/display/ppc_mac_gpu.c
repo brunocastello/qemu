@@ -50,7 +50,7 @@
 #include "trace.h"
 
 /* Device writes to VRAM: dirty for the display, and the end of any
- * blue-first COLOR_ENDIAN 0 layer record they overlap (see r300_e0_note). */
+ * card-order colour buffer record they overlap (see r300_e0_note). */
 static void r300_e0_forget(uint64_t base, uint64_t len);
 #define ppc_vram_dirty_e0(s, off, len) do {                     \
         uint64_t off_ = (off), len_ = (len);                    \
@@ -2840,10 +2840,7 @@ static void r300_cmask_clear(PPCMacGPUState *s)
     }
     r200_vram_access(s, off, off + bpr * rows, true, 8);
     if (bpp == 4) {
-        /* 32-bit buffers hold the CPU's view for COLOR_ENDIAN 0 and 2 alike
-         * (see rt_swap32 in r300_draw.c). */
-        r200_pattern_fill(vram + off, bpr * rows,
-                          r300_swap_mode(v, endian == 0 ? 2 : endian), 4);
+        r200_pattern_fill(vram + off, bpr * rows, r300_swap_mode(v, endian), 4);
     } else {
         r200_pattern_fill(vram + off, bpr * rows,
                           endian == 1 || endian == 2 ? bswap16(v) : v, 2);
@@ -3116,11 +3113,10 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
         static float degamma[256];
         static uint8_t regamma[4096];
         bool gamma = ctl & 2, alpha_avg = ctl & 4;
-        /* The byte alpha lands in: the ARGB dword in COLOR_ENDIAN order
-         * (0 as 2, see rt_swap32), stored little-endian (as
-         * 3D_CLEAR_CMASK writes it). */
-        uint32_t e = (r300_reg(s->r3, 0x4E38) >> 19) & 3;
-        uint32_t amask = r300_swap_mode(0xFF000000u, e == 0 ? 2 : e);
+        /* The byte alpha lands in: the ARGB dword in COLOR_ENDIAN order,
+         * stored little-endian (as 3D_CLEAR_CMASK writes it). */
+        uint32_t amask = r300_swap_mode(0xFF000000u,
+                                        (r300_reg(s->r3, 0x4E38) >> 19) & 3);
         int ab = ctz32(amask) / 8;
 
         if (gamma && degamma[255] == 0.0f) {
@@ -3166,29 +3162,33 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
 }
 
 /*
- * 32-bit colour buffers hold the CPU's view for COLOR_ENDIAN 0 as for 2
- * (rt_swap32 in r300_draw.c), which is how Tiger's PowerFox compositor
- * layer (US_OUT_FMT_0 C0 = B, sampled red from Z) and the Dock's and
- * Core Image's layers (C0 = R, red from X) read right.  Leopard's System
- * Preferences also renders COLOR_ENDIAN 0 layers blue first (C0 = B) but
- * samples them red from X, and those read right in the card's byte order
- * (qemu 020d3fde8f, before the CPU-view change): in the CPU's view its
- * Aqua controls came out pink.  Remember the VRAM ranges last rendered
- * blue first with COLOR_ENDIAN 0 and decode RGBA8 textures that start at
- * one and sample red from X the other way round.
+ * Colour buffers written with COLOR_ENDIAN 0 hold the card's own byte
+ * order, while RGBA8 texture decode assumes the CPU's (reversed for no
+ * TXO swap, see r300_draw.c).  Leopard's Dock renders its stack and
+ * icon-flash layers that way (tiled, COLOR_ENDIAN 0, sampled back with
+ * an R=X swizzle): read with the CPU's order, alpha landed in red and
+ * the fades flashed red/pink.  Remember the VRAM ranges last rendered
+ * like that and decode RGBA8 textures that start at one of them the
+ * other way round.
  *
- * A record ends when anything else writes over its range: another render
- * or a device write (ppc_vram_dirty_e0), or the guest CPU, which the VGA
- * dirty log shows (cleared for the range when the record is made).  Only
- * textures at a record's base count.  Every record is kept (freed slots
- * are reused): evicting one made its surface sample with the wrong order.
+ * A record ends when anything else writes over its range: a CPU-order
+ * render or a device write (ppc_vram_dirty_e0), or the guest CPU, which
+ * the VGA dirty log shows (cleared for the range when the record is
+ * made).  Without that, System Preferences' Aqua controls, uploaded by
+ * the CPU where a Core Image layer had been, came out pink and faded.
+ * Only textures at a record's base count: the Dock samples its layers
+ * from there, and "anywhere inside" caught unrelated textures.
  */
+/* Every card-order (COLOR_ENDIAN 0) colour buffer is kept: evicting one makes
+ * its surface sample with the wrong byte order (Aqua blue turns pink), which a
+ * fixed 64-entry table did with many windows open.  Freed slots are reused. */
 static struct R300E0Range { uint32_t base, size; } *r300_e0;
 static int r300_e0_n, r300_e0_cap;
+#define R300_E0_RANGES r300_e0_n
 
 static void r300_e0_forget(uint64_t base, uint64_t len)
 {
-    for (int i = 0; i < r300_e0_n; i++) {
+    for (int i = 0; i < R300_E0_RANGES; i++) {
         if (r300_e0[i].size && base < (uint64_t)r300_e0[i].base + r300_e0[i].size &&
             r300_e0[i].base < base + len) {
             r300_e0[i].size = 0;
@@ -3196,14 +3196,13 @@ static void r300_e0_forget(uint64_t base, uint64_t len)
     }
 }
 
-/* A colour buffer about to be written: a blue-first COLOR_ENDIAN 0 layer
- * or not. */
+/* A colour buffer about to be written: COLOR_ENDIAN 0 (e0) or not. */
 static void r300_e0_note(uint32_t base, uint32_t size, bool e0)
 {
     r300_e0_forget(base, size);
     if (e0) {
         int slot = -1;
-        for (int i = 0; i < r300_e0_n && slot < 0; i++) {
+        for (int i = 0; i < R300_E0_RANGES && slot < 0; i++) {
             if (!r300_e0[i].size) {
                 slot = i;
             }
@@ -3220,6 +3219,9 @@ static void r300_e0_note(uint32_t base, uint32_t size, bool e0)
     }
 }
 
+/* After the draw marked its colour buffer dirty: start watching the
+ * record's range for CPU writes (off-screen only; the scanout keeps its
+ * own dirty bits). */
 static bool r300_e0_on_screen(PPCMacGPUState *s, uint32_t base, uint32_t size)
 {
     uint64_t fb0 = s->disp.offset;
@@ -3228,15 +3230,12 @@ static bool r300_e0_on_screen(PPCMacGPUState *s, uint32_t base, uint32_t size)
     return base < fb1 && fb0 < (uint64_t)base + size;
 }
 
-/* After the draw marked its colour buffer dirty: start watching the
- * record's range for CPU writes (off-screen only; the scanout keeps its
- * own dirty bits). */
 static void r300_e0_arm(PPCMacGPUState *s, uint32_t base, uint32_t size)
 {
     if (r300_e0_on_screen(s, base, size)) {
         return;
     }
-    for (int i = 0; i < r300_e0_n; i++) {
+    for (int i = 0; i < R300_E0_RANGES; i++) {
         if (r300_e0[i].size && r300_e0[i].base == base) {
             memory_region_reset_dirty(&s->vram, base, size, DIRTY_MEMORY_VGA);
             return;
@@ -3246,7 +3245,7 @@ static void r300_e0_arm(PPCMacGPUState *s, uint32_t base, uint32_t size)
 
 static bool r300_e0_has(PPCMacGPUState *s, uint32_t addr)
 {
-    for (int i = 0; i < r300_e0_n; i++) {
+    for (int i = 0; i < R300_E0_RANGES; i++) {
         if (r300_e0[i].size && addr == r300_e0[i].base) {
             uint32_t len = r300_e0[i].size;
             /* Watched ranges only (see r300_e0_arm); reading the log
@@ -3433,11 +3432,12 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             break;
         }
     }
-    /* Blue-first COLOR_ENDIAN 0 layers (US_OUT_FMT_0 C0_SEL = B): see
-     * r300_e0_note. */
+    /* Only layers written red first (US_OUT_FMT_0 C0_SEL = R, as the Dock
+     * and Core Image do): System Preferences also renders COLOR_ENDIAN 0
+     * layers with C0 = B, and those read right as they are. */
     r300_e0_note(pkt.rt_gpu_addr, pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
                  pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
-                 ((r300_reg(s->r3, 0x46A4) >> 8) & 3) == 3);
+                 ((r300_reg(s->r3, 0x46A4) >> 8) & 3) == 1);
     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
         R300TexDesc *td = &pkt.tex[t];
         uint64_t tlen = td->size_bytes;     /* the whole mip chain */
@@ -3446,8 +3446,10 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         }
         uint32_t ga = td->gpu_addr;
         if (r300_to_vram(s, &td->gpu_addr, tlen)) {
-            /* System Preferences samples its blue-first layers red from X:
-             * card order (PowerFox's, red from Z, read as they are). */
+            /* Only as the guest samples its own card-order layers: red
+             * from X (RGBA order).  CPU uploads read as ARGB (red from Z)
+             * that land where a layer was stay as they are, whatever
+             * write path we failed to see. */
             if (td->kind == R300_TEXK_RGBA8 && !(td->endian & 1) &&
                 pkt.uniforms.tex_swz[t][0] == 0 &&
                 r300_e0_has(s, td->gpu_addr)) {
