@@ -677,6 +677,7 @@ struct PPCMacGPUState {
         uint32_t reads, writes; /* CPU accesses converted while mapped */
     } r300_ap0s[8];
     bool r300_ap0s_made;
+    MemoryRegion r300_ww_mr;    /* $R300_WRITEWATCH aperture 0 trap */
     uint32_t r300_watch_base, r300_watch_logged;
     MemoryRegion io;            /* BAR1: I/O register alias */
     MemoryRegion mmio;          /* BAR2: MMIO register space */

@@ -53,10 +53,51 @@
 /* Device writes to VRAM: dirty for the display, and the end of any
  * card-order colour buffer record they overlap (see r300_e0_note). */
 static void r300_e0_forget(uint64_t base, uint64_t len);
+/*
+ * $R300_WRITEWATCH=lo:hi (VRAM offsets, hex): log who writes VRAM in
+ * [lo, hi) -- the CPU through aperture 0 or 1, or a device path (by
+ * function) -- with the first bytes written.  A diagnostic for colours
+ * read back in the wrong byte order.
+ */
+static uint64_t r300_ww_lo, r300_ww_hi;
+static bool r300_ww_in(uint64_t off, uint64_t len)
+{
+    static int init;
+    if (!init) {
+        const char *e = getenv("R300_WRITEWATCH");
+        init = 1;
+        if (e) {
+            char *end;
+            r300_ww_lo = strtoull(e, &end, 16);
+            r300_ww_hi = *end == ':' ? strtoull(end + 1, NULL, 16) : 0;
+        }
+    }
+    return off < r300_ww_hi && r300_ww_lo < off + len;
+}
+static void r300_ww_log(const char *who, uint64_t off, uint64_t len,
+                        uint64_t val, unsigned vsize)
+{
+    static GHashTable *n;
+    unsigned c;
+    if (!n) {
+        n = g_hash_table_new(g_str_hash, g_str_equal);
+    }
+    c = GPOINTER_TO_UINT(g_hash_table_lookup(n, who)) + 1;
+    g_hash_table_insert(n, (gpointer)who, GUINT_TO_POINTER(c));
+    if (c <= 24 || !(c & (c - 1))) {
+        qemu_log("r300 writewatch: %s #%u at 0x%" PRIx64 " len %" PRIu64
+                 " val %0*" PRIx64 "\n", who, c, off, len, (int)(2 * vsize),
+                 val);
+    }
+}
 #define ppc_vram_dirty_e0(s, off, len) do {                     \
         uint64_t off_ = (off), len_ = (len);                    \
         memory_region_set_dirty(&(s)->vram, off_, len_);        \
         r300_e0_forget(off_, len_);                             \
+        if (unlikely(r300_ww_in(off_, len_))) {                 \
+            r300_ww_log(__func__, off_, len_,                   \
+                        off_ >= r300_ww_lo ? ldl_be_p((uint8_t *)memory_region_get_ram_ptr(&(s)->vram) + off_) : 0, 4); \
+        }                                                       \
     } while (0)
 
 /* UniNorth AGP bridge GART base — defined in hw/pci-host/uninorth.c */
@@ -12768,6 +12809,9 @@ static void r300_ap1_write(void *opaque, hwaddr addr, uint64_t val,
     memcpy(vram + base, b, 4);
     ppc_vram_dirty_e0(s, base, 4);
     r300_ap1_note(s, addr, true, m);
+    if (unlikely(r300_ww_in(base, 4))) {
+        r300_ww_log("aperture 1 (CPU)", addr, size, val, size);
+    }
 }
 
 /* $R300_SURFWATCH: while SURFACE0 covers a range, trap aperture 0 over it
@@ -12952,6 +12996,35 @@ static void r300_surfwatch_update(PPCMacGPUState *s)
                  s->r300_surf[3]);
     }
 }
+
+/* $R300_WRITEWATCH's aperture 0 trap: straight, as aperture 0 is mapped,
+ * with every write logged. */
+static uint64_t r300_ww_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PPCMacGPUState *s = opaque;
+    return r300_ap_load(memory_region_get_ram_ptr(&s->vram), r300_ww_lo + addr,
+                        size, 2);
+}
+
+static void r300_ww_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    PPCMacGPUState *s = opaque;
+    uint64_t off = r300_ww_lo + addr;
+
+    r300_ap_store(memory_region_get_ram_ptr(&s->vram), off, size, val, 2);
+    memory_region_set_dirty(&s->vram, off & ~3ull, 8);
+    r300_e0_forget(off & ~3ull, 8);
+    r300_ww_log("aperture 0 (CPU)", off, size, val, size);
+}
+
+static const MemoryRegionOps r300_ww_ops = {
+    .read = r300_ww_read,
+    .write = r300_ww_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
+};
 
 /*
  * From poweremu-qemu (Teufelhunden-0311, gpu-work f7ec477dde, 436772ebf8,
@@ -13503,6 +13576,14 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
         memory_region_init_io(&s->vram_ap1, obj, &r300_ap1_ops, s,
                               "ppc-mac-gpu-vram-ap1", s->r300_aper);
         memory_region_add_subregion(&s->vram_bar, s->r300_aper, &s->vram_ap1);
+        if (r300_ww_in(0, s->r300_aper) && r300_ww_hi <= s->r300_aper) {
+            memory_region_init_io(&s->r300_ww_mr, obj, &r300_ww_ops, s,
+                                  "ppc-mac-gpu-writewatch", r300_ww_hi - r300_ww_lo);
+            memory_region_add_subregion_overlap(&s->vram_bar, r300_ww_lo,
+                                                &s->r300_ww_mr, 30);
+            qemu_log("r300 writewatch: aperture 0 0x%" PRIx64 "-0x%" PRIx64 "\n",
+                     r300_ww_lo, r300_ww_hi);
+        }
         pci_register_bar(dev, PPC_MAC_GPU_VRAM_BAR,
                          PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram_bar);
     } else {
