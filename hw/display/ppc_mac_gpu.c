@@ -49,9 +49,14 @@
 #include "hw/display/ppc_mac_gpu_vp.h"
 #include "trace.h"
 
-/* Device writes to VRAM: dirty for the display. */
-#define ppc_vram_dirty_e0(s, off, len) \
-        memory_region_set_dirty(&(s)->vram, (off), (len))
+/* Device writes to VRAM: dirty for the display, and the end of any
+ * blue-first COLOR_ENDIAN 0 layer record they overlap (see r300_e0_note). */
+static void r300_e0_forget(uint64_t base, uint64_t len);
+#define ppc_vram_dirty_e0(s, off, len) do {                     \
+        uint64_t off_ = (off), len_ = (len);                    \
+        memory_region_set_dirty(&(s)->vram, off_, len_);        \
+        r300_e0_forget(off_, len_);                             \
+    } while (0)
 
 /* UniNorth AGP bridge GART base — defined in hw/pci-host/uninorth.c */
 hwaddr uninorth_get_agp_gart_base(void);
@@ -3160,6 +3165,111 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
     }
 }
 
+/*
+ * 32-bit colour buffers hold the CPU's view for COLOR_ENDIAN 0 as for 2
+ * (rt_swap32 in r300_draw.c), which is how Tiger's PowerFox compositor
+ * layer (US_OUT_FMT_0 C0 = B, sampled red from Z) and the Dock's and
+ * Core Image's layers (C0 = R, red from X) read right.  Leopard's System
+ * Preferences also renders COLOR_ENDIAN 0 layers blue first (C0 = B) but
+ * samples them red from X, and those read right in the card's byte order
+ * (qemu 020d3fde8f, before the CPU-view change): in the CPU's view its
+ * Aqua controls came out pink.  Remember the VRAM ranges last rendered
+ * blue first with COLOR_ENDIAN 0 and decode RGBA8 textures that start at
+ * one and sample red from X the other way round.
+ *
+ * A record ends when anything else writes over its range: another render
+ * or a device write (ppc_vram_dirty_e0), or the guest CPU, which the VGA
+ * dirty log shows (cleared for the range when the record is made).  Only
+ * textures at a record's base count.  Every record is kept (freed slots
+ * are reused): evicting one made its surface sample with the wrong order.
+ */
+static struct R300E0Range { uint32_t base, size; } *r300_e0;
+static int r300_e0_n, r300_e0_cap;
+
+static void r300_e0_forget(uint64_t base, uint64_t len)
+{
+    for (int i = 0; i < r300_e0_n; i++) {
+        if (r300_e0[i].size && base < (uint64_t)r300_e0[i].base + r300_e0[i].size &&
+            r300_e0[i].base < base + len) {
+            r300_e0[i].size = 0;
+        }
+    }
+}
+
+/* A colour buffer about to be written: a blue-first COLOR_ENDIAN 0 layer
+ * or not. */
+static void r300_e0_note(uint32_t base, uint32_t size, bool e0)
+{
+    r300_e0_forget(base, size);
+    if (e0) {
+        int slot = -1;
+        for (int i = 0; i < r300_e0_n && slot < 0; i++) {
+            if (!r300_e0[i].size) {
+                slot = i;
+            }
+        }
+        if (slot < 0) {
+            if (r300_e0_n == r300_e0_cap) {
+                r300_e0_cap = r300_e0_cap ? r300_e0_cap * 2 : 64;
+                r300_e0 = g_renew(struct R300E0Range, r300_e0, r300_e0_cap);
+            }
+            slot = r300_e0_n++;
+        }
+        r300_e0[slot].base = base;
+        r300_e0[slot].size = size;
+    }
+}
+
+static bool r300_e0_on_screen(PPCMacGPUState *s, uint32_t base, uint32_t size)
+{
+    uint64_t fb0 = s->disp.offset;
+    uint64_t fb1 = fb0 + (uint64_t)s->disp.stride * s->disp.height;
+
+    return base < fb1 && fb0 < (uint64_t)base + size;
+}
+
+/* After the draw marked its colour buffer dirty: start watching the
+ * record's range for CPU writes (off-screen only; the scanout keeps its
+ * own dirty bits). */
+static void r300_e0_arm(PPCMacGPUState *s, uint32_t base, uint32_t size)
+{
+    if (r300_e0_on_screen(s, base, size)) {
+        return;
+    }
+    for (int i = 0; i < r300_e0_n; i++) {
+        if (r300_e0[i].size && r300_e0[i].base == base) {
+            memory_region_reset_dirty(&s->vram, base, size, DIRTY_MEMORY_VGA);
+            return;
+        }
+    }
+}
+
+static bool r300_e0_has(PPCMacGPUState *s, uint32_t addr)
+{
+    for (int i = 0; i < r300_e0_n; i++) {
+        if (r300_e0[i].size && addr == r300_e0[i].base) {
+            uint32_t len = r300_e0[i].size;
+            /* Watched ranges only (see r300_e0_arm); reading the log
+             * clears it, which nothing else uses off-screen. */
+            if (s->renderer && !s->renderer->set_dirty_source &&
+                !r300_e0_on_screen(s, addr, len)) {
+                DirtyBitmapSnapshot *snap =
+                    memory_region_snapshot_and_clear_dirty(&s->vram, addr, len,
+                                                           DIRTY_MEMORY_VGA);
+                bool written = memory_region_snapshot_get_dirty(&s->vram, snap,
+                                                                addr, len);
+                g_free(snap);
+                if (written) {
+                    r300_e0[i].size = 0;    /* written since: CPU data now */
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                         uint32_t body_dw, const R300Indices *idx)
 {
@@ -3323,6 +3433,11 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             break;
         }
     }
+    /* Blue-first COLOR_ENDIAN 0 layers (US_OUT_FMT_0 C0_SEL = B): see
+     * r300_e0_note. */
+    r300_e0_note(pkt.rt_gpu_addr, pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
+                 pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
+                 ((r300_reg(s->r3, 0x46A4) >> 8) & 3) == 3);
     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
         R300TexDesc *td = &pkt.tex[t];
         uint64_t tlen = td->size_bytes;     /* the whole mip chain */
@@ -3331,6 +3446,13 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         }
         uint32_t ga = td->gpu_addr;
         if (r300_to_vram(s, &td->gpu_addr, tlen)) {
+            /* System Preferences samples its blue-first layers red from X:
+             * card order (PowerFox's, red from Z, read as they are). */
+            if (td->kind == R300_TEXK_RGBA8 && !(td->endian & 1) &&
+                pkt.uniforms.tex_swz[t][0] == 0 &&
+                r300_e0_has(s, td->gpu_addr)) {
+                pkt.uniforms.tex_info[t][1] ^= 1;
+            }
             continue;
         }
         /* AGP/GART texture: copy the texels out of guest memory (freed
@@ -3593,6 +3715,10 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                                             (uint64_t)pkt.cb[k].pitch * pkt.cb[k].bpp *
                                             pkt.rt_height);
                 }
+            }
+            if (!s->renderer->set_dirty_source && pkt.rt_bpp == 4 &&
+                pkt.uniforms.rt_endian == 0) {
+                r300_e0_arm(s, pkt.rt_gpu_addr, (uint32_t)len);
             }
             r200_rate.draws++;
             r200_perf.draws++;
