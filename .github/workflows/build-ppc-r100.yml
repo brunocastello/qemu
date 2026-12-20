@@ -32,7 +32,7 @@ jobs:
           mkdir build && cd build
           ../configure --python=/tmp/venv/bin/python3 --target-list=ppc-softmmu,ppc64-softmmu \
             --disable-docs --disable-sdl --disable-werror -Doptimization=2 --enable-spice --disable-dbus-display --disable-opengl
-          ninja qemu-system-ppc qemu-system-ppc64 qemu-img
+          ninja -k 0 qemu-system-ppc qemu-system-ppc64 qemu-img
       - name: Bundle Homebrew dylibs next to the binary
         run: |
           mkdir -p dist/lib
