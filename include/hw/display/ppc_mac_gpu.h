@@ -751,6 +751,7 @@ struct PPCMacGPUState {
     uint32_t host_data_h;         /* dest rect height */
     uint32_t host_data_cur_x;     /* current X position */
     uint32_t host_data_bpp;       /* bytes per pixel of the destination */
+    uint32_t host_data_swap;      /* r300: RBBM_GUICNTL.HOST_DATA_SWAP */
     uint32_t host_data_cur_y;     /* current Y position */
     uint32_t host_data_offset;    /* dest surface offset */
     uint32_t host_data_pitch;     /* dest surface pitch */
