@@ -4460,8 +4460,6 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
     if (!s->host_data_active) {
         return;
     }
-    /* RBBM_GUICNTL.HOST_DATA_SWAP: the dword as the card takes it */
-    val = r300_swap_mode(val, s->host_data_swap);
 
     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
     uint32_t bpp = s->host_data_bpp ? s->host_data_bpp : 4;
@@ -11675,24 +11673,6 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
     if (addr >= 0x780 && addr < 0x7C0) {
         seq_log("DMA  wr reg=%03x val=%08x", (unsigned)addr, (uint32_t)val);
     }
-    if (addr == 0x172C && s->r300) {
-        /*
-         * RBBM_GUICNTL: HOST_DATA_SWAP (bits 1:0), the byte swap the card
-         * applies to each HOST_DATA dword (0 none, 1 16-bit, 2 32-bit, 3
-         * half-dwords).  Leopard sets 32-bit swap for Quartz's big-endian
-         * pixels; unswapped, PowerFox's toolbar came out with its alpha in
-         * blue (lilac).  Stored here; the write also goes on below.
-         */
-        if ((val & 3) != s->host_data_swap) {
-            static int logged;
-            if (logged++ < 16) {
-                qemu_log("ppc-mac-gpu r300: HOST_DATA swap %u -> %u\n",
-                         s->host_data_swap, (unsigned)(val & 3));
-            }
-        }
-        s->host_data_swap = val & 3;
-        s->r300_shadow[0x172C / 4] = val;   /* kept for a load */
-    }
     /* No flush here: CPU-side 2D operations check their own VRAM ranges
      * (r200_vram_access), fences complete asynchronously, and the other
      * registers do not touch VRAM. */
@@ -12615,7 +12595,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
          * 0x15C0 = VAP_OUTPUT_VTX_FMT_0, 0x15CC = VAP_VTX_STATE_CNTL,
          * 0x1700 = RBBM_GUICNTL, 0x1704 = SE_TCL_TEX_PROC_CTL_0 */
         if (addr == 0x15C0 || addr == 0x15CC ||
-            addr == 0x1700 || addr == 0x1704) {   /* (RBBM_GUICNTL is 0x172C) */
+            addr == 0x1700 || addr == 0x1704) {
             break;
         }
 
@@ -13364,7 +13344,6 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
     memset(&s->regs, 0, sizeof(s->regs));
     memset(s->r300_surf, 0, sizeof(s->r300_surf));     /* no surfaces after a reset */
     s->r3_zconv = false;                /* nor a depth buffer converted for one */
-    s->host_data_swap = 0;
     r300_ap0s_update(s);
     s->hwc_w = s->hwc_h = s->hwc_idx = 0;
     s->hwc_hot_x = s->hwc_hot_y = 0;
@@ -14180,7 +14159,6 @@ static int ppc_mac_gpu_post_load(void *opaque, int version_id)
      */
     if (s->r300) {
         s->r300_aic_pt_base = s->r300_shadow[0x0AB0 / 4] & ~0xFFFu;
-        s->host_data_swap = s->r300_shadow[0x172C / 4] & 3;
     }
     r200_agp_tc_flush();
     /* The aperture's views over the restored surfaces. */
