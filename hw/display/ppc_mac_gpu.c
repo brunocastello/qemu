@@ -3550,6 +3550,23 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                      "(%ux%u), read through the GART\n", ga, td->width, td->height);
         }
     }
+    {
+        /* $R300_TEXFLIP=addr (hex, GPU address): decode that texture's
+         * 32-bit texels the other way round (a diagnostic). */
+        static int init;
+        static uint32_t flip;
+        if (!init) {
+            const char *e = getenv("R300_TEXFLIP");
+            init = 1;
+            flip = e ? strtoul(e, NULL, 16) : 0;
+        }
+        for (int t = 0; flip && t < R300_NUM_TEX_UNITS; t++) {
+            if (pkt.tex[t].bound && pkt.tex[t].kind == R300_TEXK_RGBA8 &&
+                (r300_reg(s->r3, 0x4540 + 4 * t) & ~0x1Fu) == flip) {
+                pkt.uniforms.tex_info[t][1] ^= 1;
+            }
+        }
+    }
     if (s->r3->glsl_flags & R300_GLSL_ENDIAN_MODEL) {
         /* The byte-order model's texture reads (r300_endian_model): GART
          * holds the card's bytes, VRAM the CPU's view of them. */
@@ -5885,6 +5902,15 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
                 mc_slot >= 0 ? "YES" : "no", mc_slot);
             sep_logged++;
         }
+    }
+    if (unlikely(r300_ww_in(dst_offset + (uint64_t)dst_y * dst_pitch,
+                            (uint64_t)blit_h * dst_pitch))) {
+        qemu_log("r300 writewatch: blit_sep src=0x%x/%u (%u,%u) gart=%d agp=%d "
+                 "src_swap=%u type=%u rop=%02x -> dst=0x%x/%u (%u,%u) %ux%u bpp %u "
+                 "dp_datatype=%08x\n", src_offset, src_pitch, src_x, src_y,
+                 src_is_gart, src_is_agp, s->r300_src_swap, src_type, rop3,
+                 dst_offset, dst_pitch, dst_x, dst_y, blit_w, blit_h, bpp,
+                 s->regs.dp_datatype);
     }
 
     if (rop3 == 0xCC) {
