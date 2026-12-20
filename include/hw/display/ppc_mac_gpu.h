@@ -665,6 +665,18 @@ struct PPCMacGPUState {
     uint32_t r300_surf[32];     /* r300: SURFACE0..7 regs (0x0B00 + 4*i) */
     MemoryRegion r300_watch;    /* $R300_SURFWATCH: logs CPU access to surface 0 */
     bool r300_watch_on;
+    /* Byte-order model only: aperture 0 converted inside a surface whose
+     * aperture 0 swap is 0 (r300_ap0s_update) */
+    struct R300Ap0Surf {
+        MemoryRegion mr;
+        struct PPCMacGPUState *s;
+        uint32_t lo, hi;        /* VRAM offsets, hi inclusive */
+        unsigned mode;          /* the surface's aperture 0 swap */
+        bool on;
+        const char *no;         /* why it is not converted, when it is not */
+        uint32_t reads, writes; /* CPU accesses converted while mapped */
+    } r300_ap0s[8];
+    bool r300_ap0s_made;
     uint32_t r300_watch_base, r300_watch_logged;
     MemoryRegion io;            /* BAR1: I/O register alias */
     MemoryRegion mmio;          /* BAR2: MMIO register space */
