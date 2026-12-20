@@ -4460,6 +4460,11 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
     if (!s->host_data_active) {
         return;
     }
+    if (unlikely(s->host_data_cur_x == 0 && s->host_data_cur_y == 0 &&
+                 r300_ww_in(s->host_data_offset, 4 * s->host_data_pitch))) {
+        qemu_log("r300 writewatch: host data first dword %08x %s\n", val,
+                 r200_in_pm4 ? "from the ring" : "by MMIO");
+    }
 
     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
     uint32_t bpp = s->host_data_bpp ? s->host_data_bpp : 4;
@@ -5843,6 +5848,15 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
             dst_offset, dst_pitch, dst_x, dst_y, blit_w, blit_h);
 
     /* Source type 3 = HOST data */
+    if (src_type == 3 && unlikely(r300_ww_in(dst_offset + (uint64_t)dst_y * dst_pitch,
+                                             (uint64_t)blit_h * dst_pitch))) {
+        qemu_log("r300 writewatch: host data blit -> dst=0x%x/%u (%u,%u) %ux%u gmc=%08x "
+                 "dp_datatype=%08x dp_cntl=%08x surface_cntl=%08x src_swap=%u "
+                 "dst_swap=%u cp_rb_cntl=%08x 172c=%08x\n", dst_offset, dst_pitch,
+                 dst_x, dst_y, blit_w, blit_h, gmc, s->regs.dp_datatype,
+                 s->regs.dp_cntl, s->regs.surface_cntl, s->r300_src_swap,
+                 g_r300_dst_swap, s->regs.cp_rb_cntl, s->r300_shadow[0x172C / 4]);
+    }
     if (src_type == 3) {
         s->host_data_offset = dst_offset;
         s->host_data_pitch = dst_pitch;
