@@ -1,0 +1,41 @@
+name: Build OpenBIOS for the Power Mac G5 (mac99 U3)
+# cat7/openbios G5-openbios (the firmware of cat7/qemu's PowerMac7,3) with
+# roms/openbios-g5/radeon-9700.diff, which manages our ati-radeon-9700
+# (1002:4E44) as a VGA device the way that branch manages the Radeon 9800.
+# Built in the openbios-builder image, as build-openbios-r100.yml does.
+# Output: openbios-ppc-g5 (commit it to pc-bios/ by hand after a rig test).
+on:
+  workflow_dispatch:
+  push:
+    branches: [ppc-g5]
+    paths:
+      - 'roms/openbios-g5/**'
+      - '.github/workflows/build-openbios-g5.yml'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Fetch OpenBIOS (cat7 G5-openbios)
+        run: |
+          git clone --no-checkout https://github.com/cat7/openbios.git /tmp/openbios
+          git -C /tmp/openbios fetch origin de698b8e0edc03800dfe454dc369cc4d67a97866
+          git -C /tmp/openbios checkout --detach FETCH_HEAD
+          git -C /tmp/openbios apply -p1 "$PWD/roms/openbios-g5/radeon-9700.diff"
+      - name: Build
+        run: |
+          set -euo pipefail
+          IMAGE=ghcr.io/openbios/openbios-builder@sha256:bf806644ccff091323dd56a853866ba09301b1a7fcb91e865fdb289499ef8b38
+          docker run --rm --platform linux/amd64 \
+            -e "EXTRACFLAGS=-Wno-array-bounds -Wno-address-of-packed-member" \
+            -v /tmp/openbios:/src -w /src "$IMAGE" \
+            sh -c 'config/scripts/switch-arch ppc >/dev/null && make -j2'
+          mkdir -p out
+          cp /tmp/openbios/obj-ppc/openbios-qemu.elf out/openbios-ppc-g5
+          strings out/openbios-ppc-g5 | grep -q 'ATY Radeon'
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbios-ppc-g5
+          path: out/openbios-ppc-g5
