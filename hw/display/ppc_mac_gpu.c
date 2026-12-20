@@ -3178,19 +3178,11 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
  * the CPU where a Core Image layer had been, came out pink and faded.
  * Only textures at a record's base count: the Dock samples its layers
  * from there, and "anywhere inside" caught unrelated textures.
- *
- * Which samples read the card's order depends on how the layer was
- * written (US_OUT_FMT_0 C0_SEL) and how it is read back (texture red
- * swizzle): the guest reads its own layer in the order it wrote it.
- *   Dock, Core Image (Leopard): written red first, red from X: card order.
- *   System Preferences (Leopard): blue first, red from X: as is.
- *   PowerFox's compositor (Tiger): blue first, red from Z: card order
- *   (as is, its toolbar and tab strip came out tinted lilac).
  */
 /* Every card-order (COLOR_ENDIAN 0) colour buffer is kept: evicting one makes
  * its surface sample with the wrong byte order (Aqua blue turns pink), which a
  * fixed 64-entry table did with many windows open.  Freed slots are reused. */
-static struct R300E0Range { uint32_t base, size; uint8_t c0; } *r300_e0;
+static struct R300E0Range { uint32_t base, size; } *r300_e0;
 static int r300_e0_n, r300_e0_cap;
 #define R300_E0_RANGES r300_e0_n
 
@@ -3204,9 +3196,8 @@ static void r300_e0_forget(uint64_t base, uint64_t len)
     }
 }
 
-/* A colour buffer about to be written: COLOR_ENDIAN 0 (e0) or not, and
- * the channel its first byte gets (C0_SEL: 1 red, 3 blue). */
-static void r300_e0_note(uint32_t base, uint32_t size, bool e0, uint8_t c0)
+/* A colour buffer about to be written: COLOR_ENDIAN 0 (e0) or not. */
+static void r300_e0_note(uint32_t base, uint32_t size, bool e0)
 {
     r300_e0_forget(base, size);
     if (e0) {
@@ -3225,7 +3216,6 @@ static void r300_e0_note(uint32_t base, uint32_t size, bool e0, uint8_t c0)
         }
         r300_e0[slot].base = base;
         r300_e0[slot].size = size;
-        r300_e0[slot].c0 = c0;
     }
 }
 
@@ -3253,8 +3243,7 @@ static void r300_e0_arm(PPCMacGPUState *s, uint32_t base, uint32_t size)
     }
 }
 
-/* The C0_SEL of the card-order layer starting at addr, or 0 for none. */
-static uint8_t r300_e0_has(PPCMacGPUState *s, uint32_t addr)
+static bool r300_e0_has(PPCMacGPUState *s, uint32_t addr)
 {
     for (int i = 0; i < R300_E0_RANGES; i++) {
         if (r300_e0[i].size && addr == r300_e0[i].base) {
@@ -3271,13 +3260,13 @@ static uint8_t r300_e0_has(PPCMacGPUState *s, uint32_t addr)
                 g_free(snap);
                 if (written) {
                     r300_e0[i].size = 0;    /* written since: CPU data now */
-                    return 0;
+                    return false;
                 }
             }
-            return r300_e0[i].c0;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
 static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
@@ -3443,15 +3432,12 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             break;
         }
     }
-    /* Layers written red or blue first (US_OUT_FMT_0 C0_SEL); see
-     * r300_e0_note. */
-    {
-        uint8_t c0 = (r300_reg(s->r3, 0x46A4) >> 8) & 3;
-        r300_e0_note(pkt.rt_gpu_addr,
-                     pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
-                     pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
-                     (c0 == 1 || c0 == 3), c0);
-    }
+    /* Only layers written red first (US_OUT_FMT_0 C0_SEL = R, as the Dock
+     * and Core Image do): System Preferences also renders COLOR_ENDIAN 0
+     * layers with C0 = B, and those read right as they are. */
+    r300_e0_note(pkt.rt_gpu_addr, pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
+                 pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
+                 ((r300_reg(s->r3, 0x46A4) >> 8) & 3) == 1);
     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
         R300TexDesc *td = &pkt.tex[t];
         uint64_t tlen = td->size_bytes;     /* the whole mip chain */
@@ -3460,18 +3446,14 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         }
         uint32_t ga = td->gpu_addr;
         if (r300_to_vram(s, &td->gpu_addr, tlen)) {
-            /* Only as the guest reads its own card-order layers back:
-             * red first sampled red from X, blue first sampled red from Z
-             * (see r300_e0_note).  Other reads of a layer's range stay as
-             * they are. */
+            /* Only as the guest samples its own card-order layers: red
+             * from X (RGBA order).  CPU uploads read as ARGB (red from Z)
+             * that land where a layer was stay as they are, whatever
+             * write path we failed to see. */
             if (td->kind == R300_TEXK_RGBA8 && !(td->endian & 1) &&
-                (pkt.uniforms.tex_swz[t][0] == 0 ||
-                 pkt.uniforms.tex_swz[t][0] == 2)) {
-                uint8_t c0 = r300_e0_has(s, td->gpu_addr);
-                if ((c0 == 1 && pkt.uniforms.tex_swz[t][0] == 0) ||
-                    (c0 == 3 && pkt.uniforms.tex_swz[t][0] == 2)) {
-                    pkt.uniforms.tex_info[t][1] ^= 1;
-                }
+                pkt.uniforms.tex_swz[t][0] == 0 &&
+                r300_e0_has(s, td->gpu_addr)) {
+                pkt.uniforms.tex_info[t][1] ^= 1;
             }
             continue;
         }
