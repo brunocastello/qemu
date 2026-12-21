@@ -93,6 +93,17 @@ static void unin_add_agp_capability(PCIDevice *d, Error **errp)
 
 static hwaddr unin_agp_gart_base;
 static uint32_t unin_agp_gart_gen;     /* bumped on any GART register write */
+static bool unin_agp_gart_u3;          /* the table is the U3's (G5) format */
+
+/*
+ * Whether the published GART table is the U3's: big-endian entries, bit 31
+ * valid, the page number below.  UniNorth's (G4) are little-endian, the
+ * page address in bits 31:12.
+ */
+bool uninorth_agp_gart_is_u3(void)
+{
+    return unin_agp_gart_u3;
+}
 
 uint32_t uninorth_get_agp_gart_gen(void)
 {
@@ -809,6 +820,16 @@ static void u3_agp_pci_host_config_write(PCIDevice *d, uint32_t addr,
                           s->gart_dummy);
     /* Nothing caches translations, so an invalidate completes at once */
     d->config[U3_CFG_GART_CTRL] &= ~U3_GART_CTRL_INV;
+
+    /*
+     * Publish the table to the card models that walk the GART themselves
+     * (ati-radeon-9700), as the UniNorth AGP bridge does on the G4.
+     */
+    unin_agp_gart_u3 = true;
+    unin_agp_gart_base = (s->gart_ctrl & U3_GART_CTRL_EN) ?
+        ((hwaddr)(s->gart_base & ~U3_GART_PAGE_MASK) |
+         ((hwaddr)(s->agp_base & 0xf) << 32)) : 0;
+    qatomic_inc(&unin_agp_gart_gen);
 }
 
 /* Decode register: 16M at 0xfa000000-0xfeffffff, 256M at 0x8 and 0xa-0xe */
@@ -1061,6 +1082,8 @@ static void pci_u3_agp_reset(DeviceState *dev)
     s->agp_base = 0;
     s->gart_ctrl = 0;
     s->gart_dummy = 0;
+    unin_agp_gart_base = 0;
+    qatomic_inc(&unin_agp_gart_gen);
 }
 
 static void pci_u3_agp_class_init(ObjectClass *klass, void *data)

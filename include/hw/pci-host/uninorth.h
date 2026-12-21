@@ -76,6 +76,7 @@ struct UNINHostState {
  */
 hwaddr uninorth_get_agp_gart_base(void);
 uint32_t uninorth_get_agp_gart_gen(void);
+bool uninorth_agp_gart_is_u3(void);
 /* U3 AGP transactions outside the GART aperture go to @as */
 void u3_agp_set_dma_as(UNINHostState *s, AddressSpace *as);
 

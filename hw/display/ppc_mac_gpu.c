@@ -103,6 +103,7 @@ static void r300_ww_log(const char *who, uint64_t off, uint64_t len,
 /* UniNorth AGP bridge GART base — defined in hw/pci-host/uninorth.c */
 hwaddr uninorth_get_agp_gart_base(void);
 uint32_t uninorth_get_agp_gart_gen(void);
+bool uninorth_agp_gart_is_u3(void);
 
 /* ========================================================================
  * Blit path instrumentation — tracks which engine fires and when
@@ -4143,8 +4144,20 @@ static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s,
      * PTEs, because the GPU/bridge hardware reads them in LE natively.
      * PTE format: bits [31:12] = physical page, bit 0 = valid.
      */
-    uint32_t pte_val = le32_to_cpu(pte_raw);
-    hwaddr phys_page = (hwaddr)(pte_val & 0xFFFFF000U);
+    uint32_t pte_val;
+    hwaddr phys_page;
+
+    if (uninorth_agp_gart_is_u3()) {
+        /* U3 (G5): big-endian, bit 31 valid, page number below */
+        pte_val = be32_to_cpu(pte_raw);
+        if (!(pte_val & 0x80000000U)) {
+            return false;
+        }
+        phys_page = (hwaddr)(pte_val & 0x7FFFFFFFU) << 12;
+    } else {
+        pte_val = le32_to_cpu(pte_raw);
+        phys_page = (hwaddr)(pte_val & 0xFFFFF000U);
+    }
 
     if (phys_page == 0) {
         return false;
