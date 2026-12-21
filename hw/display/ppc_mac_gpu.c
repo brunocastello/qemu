@@ -4523,7 +4523,7 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
 
     /*
      * On the R300 a HOST_DATA register write is a value, which passes the 2D
-     * source and destination swaps (0x15D8, 0x15D0) on its way to memory;
+     * source and destination swaps (0x15D4, 0x15D0) on its way to memory;
      * mc_vram_write32 stores raw bytes and VRAM holds pixels as the CPU sees
      * them, big-endian.  Leopard uses both cases: PowerFox's toolbar comes
      * with swaps 2 and 2, which cancel (stored as it came, its alpha showed
