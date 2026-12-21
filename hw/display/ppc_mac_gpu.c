@@ -4522,14 +4522,22 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
     }
 
     /*
-     * A HOST_DATA register write is a value (the register block is
-     * little-endian, like the card), while mc_vram_write32 stores raw
-     * bytes and VRAM holds pixels as the CPU sees them, big-endian (as
-     * fill_vram_px stores a fill colour).  Stored as it came, Leopard's
-     * PowerFox toolbar (ARGB words through HOST_DATA) landed byte-reversed
-     * and its alpha showed in blue.
+     * On the R300 a HOST_DATA register write is a value, which passes the 2D
+     * source and destination swaps (0x15D8, 0x15D0) on its way to memory;
+     * mc_vram_write32 stores raw bytes and VRAM holds pixels as the CPU sees
+     * them, big-endian.  Leopard uses both cases: PowerFox's toolbar comes
+     * with swaps 2 and 2, which cancel (stored as it came, its alpha showed
+     * in blue), and icons such as the System Preferences padlock with 0 and
+     * 2, one reversal (without it, alpha showed in red).  The older cards
+     * have no such registers and keep the raw store.
      */
-    mc_vram_write32(s, vram, linear_addr, cpu_to_be32(val));
+    if (s->r300) {
+        uint32_t v = r300_swap_mode(r300_swap_mode(val, s->r300_src_swap),
+                                    g_r300_dst_swap);
+        mc_vram_write32(s, vram, linear_addr, cpu_to_be32(v));
+    } else {
+        mc_vram_write32(s, vram, linear_addr, val);
+    }
 
     /* Advance cursor: left-to-right, then next row */
     s->host_data_cur_x++;
