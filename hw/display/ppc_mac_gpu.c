@@ -4466,6 +4466,16 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
                  r200_in_pm4 ? "from the ring" : "by MMIO");
     }
 
+    if (unlikely(s->r300_src_swap != s->host_data_src_swap &&
+                 r300_ww_in(s->host_data_offset, 4 * s->host_data_pitch))) {
+        static unsigned logged;
+        if (logged++ < 16) {
+            qemu_log("r300 writewatch: source swap now %u, %u when the host data "
+                     "blit started (pixel %u,%u)\n", s->r300_src_swap,
+                     s->host_data_src_swap, s->host_data_cur_x, s->host_data_cur_y);
+        }
+    }
+
     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
     uint32_t bpp = s->host_data_bpp ? s->host_data_bpp : 4;
 
@@ -4522,18 +4532,18 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
     }
 
     /*
-     * On the R300 a HOST_DATA register write is a value, which passes the 2D
-     * source and destination swaps (0x15D4, 0x15D0) on its way to memory;
-     * mc_vram_write32 stores raw bytes and VRAM holds pixels as the CPU sees
-     * them, big-endian.  Leopard uses both cases: PowerFox's toolbar comes
-     * with swaps 2 and 2, which cancel (stored as it came, its alpha showed
-     * in blue), and icons such as the System Preferences padlock with 0 and
-     * 2, one reversal (without it, alpha showed in red).  The older cards
-     * have no such registers and keep the raw store.
+     * On the R300 a HOST_DATA register write is a value that passes the 2D
+     * source swap (0x15D4), as copies from system memory do: 2 for Quartz's
+     * ARGB words, 0 for GL textures, which are byte arrays.  VRAM holds
+     * pixels as the CPU sees them and mc_vram_write32 stores raw bytes.
+     * The swap is the one set when the blit started, whatever the register
+     * is set to before the last pixel comes.  Leopard uses both:
+     * PowerFox's toolbar (2; reversed, its alpha showed in blue) and the
+     * System Preferences padlock (0; not reversed, it showed in red).  The
+     * older cards have no such register and keep the raw store.
      */
     if (s->r300) {
-        uint32_t v = r300_swap_mode(r300_swap_mode(val, s->r300_src_swap),
-                                    g_r300_dst_swap);
+        uint32_t v = bswap32(r300_swap_mode(val, s->host_data_src_swap));
         mc_vram_write32(s, vram, linear_addr, cpu_to_be32(v));
     } else {
         mc_vram_write32(s, vram, linear_addr, val);
@@ -5255,6 +5265,7 @@ static void ppc_mac_gpu_2d_blit(PPCMacGPUState *s)
         s->host_data_cur_x = 0;
         s->host_data_cur_y = 0;
         s->host_data_bpp = gmc_dst_bpp(s->regs.dp_gui_master_cntl);
+        s->host_data_src_swap = s->r300_src_swap;
         s->host_data_active = true;
 
         gpu_debug_log("2D_HOST_BLT dst=0x%x+%u dxy=%u,%u %ux%u",
@@ -5884,6 +5895,7 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
         s->host_data_cur_x = 0;
         s->host_data_cur_y = 0;
         s->host_data_bpp = gmc_dst_bpp(gmc);
+        s->host_data_src_swap = s->r300_src_swap;
         s->host_data_active = true;
         return;
     }
@@ -9554,6 +9566,7 @@ static void ppc_mac_gpu_process_pm4(PPCMacGPUState *s,
                         s->host_data_cur_x = pix_idx % blit_w;
                         s->host_data_cur_y = pix_idx / blit_w;
                         s->host_data_bpp = bpp;
+                        s->host_data_src_swap = s->r300_src_swap;
                         s->host_data_active = true;
                     } else {
                         /* All inline data written, mark dirty */
