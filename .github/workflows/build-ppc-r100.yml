@@ -1,0 +1,36 @@
+name: Build cat7 G5-openbios qemu-system-ppc64 unmodified (reference for the G5 port)
+on:
+  workflow_dispatch:
+    inputs:
+      runner: { description: 'runner label', default: 'xcode-27' }
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Dependencies
+        run: |
+          brew install ninja pkgconf glib pixman libslirp dylibbundler
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q distlib tomli
+      - name: Configure and build
+        run: |
+          mkdir build && cd build
+          ../configure --python=/tmp/venv/bin/python3 --target-list=ppc64-softmmu \
+            --disable-docs --disable-sdl --disable-werror -Doptimization=2 --enable-slirp
+          ninja -k 0 qemu-system-ppc64 qemu-img
+      - name: Bundle
+        run: |
+          mkdir -p dist/lib
+          cp build/qemu-system-ppc64 build/qemu-img dist/
+          dylibbundler -of -b -x dist/qemu-system-ppc64 -x dist/qemu-img -d dist/lib -p @executable_path/lib/
+          for f in dist/qemu-system-ppc64 dist/qemu-img dist/lib/*.dylib; do
+            while [ "$(otool -l "$f" | grep -c 'path @executable_path/lib/')" -gt 1 ]; do
+              install_name_tool -delete_rpath @executable_path/lib/ "$f"; done; done
+          cp -R pc-bios dist/pc-bios
+          for f in dist/qemu-system-ppc64 dist/qemu-img dist/lib/*.dylib; do codesign -f -s - "$f"; done
+          tar -czf qemu-cat7-g5-macos-arm64.tgz -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-cat7-g5-macos-arm64
+          path: qemu-cat7-g5-macos-arm64.tgz
