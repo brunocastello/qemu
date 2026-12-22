@@ -1433,6 +1433,22 @@ static void r200_programmed_mode(PPCMacGPUState *s, uint32_t *width,
     }
 }
 
+/*
+ * Is dst_pitch already recorded for the programmed mode? s->disp cannot tell:
+ * it is the mode of the last display update, and the guest may have changed
+ * mode more than once since.
+ */
+static bool r200_present_pitch_is(PPCMacGPUState *s, uint32_t dst_pitch)
+{
+    uint32_t w, h, bpp;
+
+    r200_programmed_mode(s, &w, &h, &bpp);
+    return s->disp_stride_override_active &&
+           s->disp_stride_override_value == dst_pitch &&
+           s->disp_stride_override_size == (w << 16 | h) &&
+           s->disp_stride_override_bpp == bpp;
+}
+
 static void r200_set_present_pitch(PPCMacGPUState *s, uint32_t dst_pitch)
 {
     uint32_t w, h, bpp, min;
@@ -4201,7 +4217,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
              * at the card's 3D pitch (a multiple of 32 pixels): scan out
              * at that pitch, as the R200 path does for its present BLT. */
             if (pkt.rt_gpu_addr == s->disp.offset &&
-                pkt.rt_pitch * pkt.rt_bpp != s->disp.stride) {
+                !r200_present_pitch_is(s, pkt.rt_pitch * pkt.rt_bpp)) {
                 r200_set_present_pitch(s, pkt.rt_pitch * pkt.rt_bpp);
             }
         }
