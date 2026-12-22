@@ -754,7 +754,6 @@ struct PPCMacGPUState {
     uint32_t host_data_cur_y;     /* current Y position */
     uint32_t host_data_offset;    /* dest surface offset */
     uint32_t host_data_pitch;     /* dest surface pitch */
-    uint32_t host_data_src_swap;  /* R300: 0x15D4 when the blit started */
     bool host_data_macro_tile;    /* dest surface uses macro tiling */
     bool host_data_active;        /* host data transfer in progress */
 
