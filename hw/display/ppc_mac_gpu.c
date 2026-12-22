@@ -4532,19 +4532,19 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
     }
 
     /*
-     * On the R300 a HOST_DATA register write is a value that passes the 2D
-     * source swap (0x15D4), as copies from system memory do: 2 for Quartz's
-     * ARGB words, 0 for GL textures, which are byte arrays.  VRAM holds
-     * pixels as the CPU sees them and mc_vram_write32 stores raw bytes.
-     * The swap is the one set when the blit started, whatever the register
-     * is set to before the last pixel comes.  Leopard uses both:
-     * PowerFox's toolbar (2; reversed, its alpha showed in blue) and the
-     * System Preferences padlock (0; not reversed, it showed in red).  The
-     * older cards have no such register and keep the raw store.
+     * The R300 treats HOST_DATA as the 2D engine treats any copy source: the
+     * dword it receives (the register value, little-endian like the card; from
+     * the ring after the CP's 32-bit buffer swap) passes the source swap that
+     * was set when the blit started (0x15D4), and the result is stored as a
+     * card dword.  QEMU's VRAM is the card's memory as aperture 0 shows it to
+     * the CPU (32-bit swap): a card dword d is held as its big-endian bytes.
+     * So swap 2 stores the value as it came, as blit_sep stores a swap-2 copy
+     * from system memory.  Older cards have no such register and keep the raw
+     * store.
      */
     if (s->r300) {
-        uint32_t v = bswap32(r300_swap_mode(val, s->host_data_src_swap));
-        mc_vram_write32(s, vram, linear_addr, cpu_to_be32(v));
+        mc_vram_write32(s, vram, linear_addr,
+                        cpu_to_be32(r300_swap_mode(val, s->host_data_src_swap)));
     } else {
         mc_vram_write32(s, vram, linear_addr, val);
     }
