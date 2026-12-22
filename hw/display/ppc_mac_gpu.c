@@ -3560,14 +3560,57 @@ static void r300_xfer_end(PPCMacGPUState *s, R300SysXfer *x, uint8_t *vram)
  * without a depth buffer.  Anything else stays dropped.  Two waits for the
  * renderer a draw, so the count, how many were copied back, and the time
  * are logged.
+ *
+ * The staging also serves 8-bit colour buffers (lanes).  VRAM here is the
+ * card's memory through aperture 0's 32-bit swap, so the card's byte c is at
+ * c ^ 3: 8-bit textures are read that way, and host data and copies out of
+ * system memory store them that way.  The renderer writes pixel c at byte c,
+ * so the rows are converted on the way in and out.  (Tiger's GL driver
+ * uploads 8-bit textures by drawing them into place: the Y, Cb and Cr planes
+ * of a browser's video came out with every four columns mirrored.)
  */
 #define R300_STAGE_ROW 256u
-static int r300_draw_staged(PPCMacGPUState *s, uint8_t *vram, R300DrawPacket *pkt)
+
+/* Copy a row of whole words, exchanging bytes c and c ^ 3 with lanes. */
+static void r300_stage_row(uint8_t *dst, const uint8_t *src, uint32_t n,
+                           bool lanes)
+{
+    if (!lanes) {
+        memcpy(dst, src, n);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i += 4) {
+        stl_he_p(dst + i, bswap32(ldl_he_p(src + i)));
+    }
+}
+
+/* An 8-bit colour buffer in VRAM that r300_draw_staged can convert. */
+static bool r300_lanes_target(PPCMacGPUState *s, const R300DrawPacket *pkt)
+{
+    uint64_t row = ROUND_UP(pkt->rt_pitch * pkt->rt_bpp, R300_STAGE_ROW);
+
+    if (pkt->rt_bpp != 1 || !r300_endian_model() ||
+        (r300_reg(s->r3, 0x4E38) >> 19) & 3) {      /* COLORENDIAN */
+        return false;
+    }
+    if (pkt->num_cb > 1 || pkt->aa_samples > 1 || pkt->depth.attach ||
+        pkt->rt_pitch % 4 || pkt->rt_gpu_addr % 4 ||
+        row * pkt->rt_height > s->stage_size) {
+        r300_warn_once("8-bit colour buffer drawn without its byte order", NULL);
+        return false;
+    }
+    return true;
+}
+
+static int r300_draw_staged(PPCMacGPUState *s, uint8_t *vram,
+                            R300DrawPacket *pkt, bool lanes)
 {
     static uint64_t count, copied, usec;
     uint32_t dst = pkt->rt_gpu_addr, pitch = pkt->rt_pitch;
     uint32_t row = pitch * pkt->rt_bpp, rows = pkt->rt_height;
     uint32_t srow = ROUND_UP(row, R300_STAGE_ROW);
+    /* the rows the draw can touch */
+    uint32_t y0 = MIN(pkt->scissor[1], rows), y1 = MIN(pkt->scissor[3], rows);
     uint64_t off = s->vram_size, len = (uint64_t)srow * rows;
     uint32_t resets = s->reset_count;
     int64_t t0 = g_get_monotonic_time();
@@ -3599,8 +3642,9 @@ static int r300_draw_staged(PPCMacGPUState *s, uint8_t *vram, R300DrawPacket *pk
         return -1;
     }
     uint64_t failures = r300_gpu_failures(s);
-    for (uint32_t y = 0; y < rows; y++) {
-        memcpy(vram + off + (uint64_t)y * srow, vram + dst + (uint64_t)y * row, row);
+    for (uint32_t y = y0; y < y1; y++) {
+        r300_stage_row(vram + off + (uint64_t)y * srow,
+                       vram + dst + (uint64_t)y * row, row, lanes);
     }
     if (s->stage_dirty_hi > s->stage_dirty_lo) {    /* as r300_xfer_begin */
         s->stage_dirty_lo = MIN(s->stage_dirty_lo, off);
@@ -3632,19 +3676,24 @@ static int r300_draw_staged(PPCMacGPUState *s, uint8_t *vram, R300DrawPacket *pk
     } else if (r300_gpu_failures(s) != failures) {
         r300_warn_once("staged colour buffer not copied back: GPU work failed", NULL);
     } else {
-        for (uint32_t y = 0; y < rows; y++) {
-            memcpy(vram + dst + (uint64_t)y * row, vram + off + (uint64_t)y * srow, row);
+        for (uint32_t y = y0; y < y1; y++) {
+            r300_stage_row(vram + dst + (uint64_t)y * row,
+                           vram + off + (uint64_t)y * srow, row, lanes);
         }
-        memory_region_set_dirty(&s->vram, dst, (uint64_t)row * rows); /* texture caches */
+        if (y1 > y0) {                      /* texture caches */
+            memory_region_set_dirty(&s->vram, dst + (uint64_t)y0 * row,
+                                    (uint64_t)row * (y1 - y0));
+        }
         back = true;
     }
     usec += g_get_monotonic_time() - t0;
     count++;
     copied += back;
     if (count == 1) {
-        qemu_log("ppc-mac-gpu r300: colour buffer %06x (%ux%u, %u B a row) is not "
-                 "where the renderer can draw it: drawn in the private staging, "
-                 "%s (%.2f ms)\n", dst, pkt->rt_width, rows, row,
+        qemu_log("ppc-mac-gpu r300: colour buffer %06x (%ux%u, %u B a row) %s: "
+                 "drawn in the private staging, %s (%.2f ms)\n",
+                 dst, pkt->rt_width, rows, row,
+                 lanes ? "has 8-bit pixels" : "is not where the renderer can draw it",
                  back ? "copied back" : "NOT copied back", usec / 1000.0);
     }
     if (count == 2 || count == 10 || count == 100 || count % 1000 == 0) {
@@ -4086,13 +4135,16 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         if (!sys_ok) {
             r300_warn_once("system-memory colour buffer not mapped", NULL);
         }
-        int rr = sys_ok ? s->renderer->draw_r300(s->renderer_opaque, vram,
-                                                 s->vram_size + (sys.len ? s->stage_size : 0),
-                                                 &pkt) : 0;
+        bool lanes = !sys.len && r300_lanes_target(s, &pkt);
+        int rr = !sys_ok ? 0 :
+                 lanes ? r300_draw_staged(s, vram, &pkt, true) :
+                 s->renderer->draw_r300(s->renderer_opaque, vram,
+                                        s->vram_size + (sys.len ? s->stage_size : 0),
+                                        &pkt);
         if (rr == PPC_MAC_GPU_DRAW_REMAP) {
             /* (a system-memory buffer is in the staging already, rows as
              * the guest's: not moved again) */
-            rr = sys.len ? -1 : r300_draw_staged(s, vram, &pkt);
+            rr = sys.len ? -1 : r300_draw_staged(s, vram, &pkt, false);
         }
         if (sys.len && sys_ok && rr >= 0) {
             r300_xfer_end(s, &sys, vram);
