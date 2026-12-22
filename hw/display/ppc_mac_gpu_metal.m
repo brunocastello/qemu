@@ -6841,6 +6841,7 @@ typedef struct RQJob {
     uint32_t seq;
     R200DrawPacket r200;    /* copies of verts/indices; host_data taken over */
     R300DrawPacket r300;    /* the packet's owned buffers, taken over */
+    uint64_t vram_size;     /* R300: the VRAM it may use (draw_r300's) */
     RQRanges ranges;
     struct RQJob *next;     /* the free list */
 } RQJob;
@@ -7013,12 +7014,13 @@ static void r200_job_free(RQJob *job)
 
 /* The R300 packet's owned fields (r300_draw_free's list) are taken over;
  * the device's r300_draw_free then frees only what was not queued. */
-static RQJob *r300_job_new(R300DrawPacket *pkt)
+static RQJob *r300_job_new(R300DrawPacket *pkt, uint64_t vram_size)
 {
     RQJob *job = rq_job_alloc();
     R300DrawPacket *p = &job->r300;
 
     job->kind = RQ_R300;
+    job->vram_size = vram_size;
     *p = *pkt;
     pkt->glsl = NULL;
     pkt->vs_glsl = NULL;
@@ -7177,7 +7179,7 @@ static void *rqueue_thread(void *unused)
         } else if (job->kind == RQ_R200) {
             r200_draw_encode(st, st->vram_ptr, st->vram_size, &job->r200);
         } else {
-            r300_draw_encode(st, st->vram_ptr, st->vram_size, &job->r300);
+            r300_draw_encode(st, st->vram_ptr, job->vram_size, &job->r300);
         }
         pthread_mutex_unlock(&g_render_lock);
         pthread_mutex_lock(&g_rq_mtx);
@@ -7628,6 +7630,7 @@ static id<MTLTexture> r200_view(PPCMacGPUMetalState *st, R200TexKey k,
 }
 
 static uint32_t g_r200_seq;
+static uint64_t g_metal_gpu_failures;   /* command buffers ended in error */
 
 /* Sequence numbers come from the CP thread (async fences) and the render
  * thread (internal commits): allocate them atomically. */
@@ -7731,6 +7734,11 @@ static uint32_t r200_commit_as(void (*done)(void *, uint32_t), void *arg,
     }
     g_r200_enc_depth_off = ~0u;
     uint32_t seq = forced_seq ? forced_seq : r200_next_seq();
+    [g_r200_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.status == MTLCommandBufferStatusError) {
+            qatomic_inc(&g_metal_gpu_failures);
+        }
+    }];
     if (done) {
         [g_r200_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             done(arg, seq);
@@ -7799,6 +7807,8 @@ static bool r200_flush_locked(PPCMacGPUMetalState *st)
     r200_commit(NULL, NULL);
     [g_r200_inflight waitUntilCompleted];
     if (g_r200_inflight.status == MTLCommandBufferStatusError) {
+        /* counted here too: completion handlers may not have run yet */
+        qatomic_inc(&g_metal_gpu_failures);
         r200_metal_warn(32, "command buffer failed", 0, 0);
     }
     [g_r200_inflight release];
@@ -8687,6 +8697,40 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
 }
 
 /*
+ * A colour buffer that cannot be mapped as a linear texture, with the
+ * numbers (the first few).  Returns -1 when it is outside video memory or
+ * has no rows; PPC_MAC_GPU_DRAW_REMAP when only its address or its bytes a
+ * row are in the way, and the device can draw it elsewhere.
+ */
+static int r300_metal_cb_unusable(const R300DrawPacket *pkt, uint32_t addr,
+                                  uint32_t bpr, NSUInteger align,
+                                  uint64_t vram_size)
+{
+    static unsigned said;
+    bool remap = bpr && (uint64_t)addr + (uint64_t)bpr * pkt->rt_height <= vram_size;
+    char why[112];
+
+    if (!remap) {
+        r300_metal_warn(1, "colour buffer unusable as a linear view");
+    }
+    if (said < 8) {
+        said++;
+        if (remap) {
+            snprintf(why, sizeof(why), "address and row must be multiples of %lu B "
+                     "to be drawn in place; handed back to be drawn elsewhere",
+                     (unsigned long)align);
+        } else {
+            snprintf(why, sizeof(why), "%s, not drawn",
+                     bpr ? "past the end of video memory" : "no rows");
+        }
+        qemu_log("ppc-mac-gpu r300: colour buffer %06x, %ux%u, %u px a row "
+                 "of %u B = %u B, view %u: %s\n", addr, pkt->rt_width,
+                 pkt->rt_height, pkt->rt_pitch, pkt->rt_bpp, bpr, pkt->rt_view, why);
+    }
+    return remap ? PPC_MAC_GPU_DRAW_REMAP : -1;
+}
+
+/*
  * A stage of a r300_us_to_glsl() source as a Metal function: GLSL ->
  * SPIR-V -> MSL (r300_spirv.c), compiled once per source and stage.
  */
@@ -9535,8 +9579,7 @@ static int r300_draw_encode(PPCMacGPUMetalState *st, uint8_t *vram_ptr,
         if ((addr % align) || (bpr % align) || !bpr ||
             (uint64_t)addr + (uint64_t)bpr * pkt->rt_height > vram_size) {
             if (k == 0) {
-                r300_metal_warn(1, "colour buffer unusable as a linear view");
-                return -1;
+                return r300_metal_cb_unusable(pkt, addr, bpr, align, vram_size);
             }
             r300_metal_warn(256, "render target B-D unusable as a linear view");
             ncb = k;
@@ -9872,7 +9915,8 @@ static int r300_draw_encode(PPCMacGPUMetalState *st, uint8_t *vram_ptr,
 }
 
 /* A draw's deterministic rejections, as r200_draw_rejects().  Returns
- * -1 (rejected), 1 (nothing to draw) or 0 (encode it). */
+ * -1 (rejected), PPC_MAC_GPU_DRAW_REMAP, 1 (nothing to draw) or 0 (encode
+ * it). */
 static int r300_draw_rejects(PPCMacGPUMetalState *st, uint64_t vram_size,
                              const R300DrawPacket *pkt)
 {
@@ -9909,8 +9953,7 @@ static int r300_draw_rejects(PPCMacGPUMetalState *st, uint64_t vram_size,
         if ((addr % align) || (bpr % align) || !bpr ||
             (uint64_t)addr + (uint64_t)bpr * pkt->rt_height > vram_size) {
             if (k == 0) {
-                r300_metal_warn(1, "colour buffer unusable as a linear view");
-                return -1;
+                return r300_metal_cb_unusable(pkt, addr, bpr, align, vram_size);
             }
             break;      /* targets B-D are dropped, as the encode side does */
         }
@@ -9936,12 +9979,17 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
     }
     r = r300_draw_rejects(st, vram_size, pkt);
     if (r) {
-        return r < 0 ? -1 : 0;      /* rejected, or nothing to draw */
+        return r < 0 ? r : 0;       /* rejected, or nothing to draw */
     }
     /* The job takes the packet's heap buffers over (see r300_job_new);
      * the device's r300_draw_free frees what is left. */
-    rq_push(r300_job_new((R300DrawPacket *)(uintptr_t)pkt));
+    rq_push(r300_job_new((R300DrawPacket *)(uintptr_t)pkt, vram_size));
     return 0;
+}
+
+static uint64_t metal_gpu_failures(void *opaque)
+{
+    return qatomic_read(&g_metal_gpu_failures);
 }
 
 static PPCMacGPURenderer metal_renderer = {
@@ -9962,6 +10010,7 @@ static PPCMacGPURenderer metal_renderer = {
     .submit_r200       = metal_submit_r200,
     .fill_notify_r200  = metal_fill_notify_r200,
     .range_busy_r200   = metal_range_busy_r200,
+    .gpu_failures      = metal_gpu_failures,
     .get_caps          = metal_get_caps,
     .get_drag_state    = metal_get_drag_state,
     .get_drag_snap     = NULL,

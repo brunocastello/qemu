@@ -352,7 +352,17 @@ typedef struct PPCMacGPURenderer {
      * tex[].host_data, nulling them in pkt); after the call the packet's
      * scalar fields may still be read, and r300_draw_free() frees what is
      * left.
+     *
+     * Returns 0, or -1 for a draw it does not render, or
+     * PPC_MAC_GPU_DRAW_REMAP: nothing was drawn or taken over, because the
+     * first colour buffer cannot be drawn where it is (its address or its
+     * bytes a row; Metal maps it as a linear texture) though it could be
+     * elsewhere.  The device then draws it in its private staging, in rows
+     * of a multiple of R300_STAGE_ROW bytes (an alignment chosen there, not
+     * one every renderer promises), and copies it back.  Returned again for
+     * the staging, the draw is dropped.
      */
+#define PPC_MAC_GPU_DRAW_REMAP (-2)
     int (*draw_r300)(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
                      const struct R300DrawPacket *pkt);
 
@@ -390,6 +400,14 @@ typedef struct PPCMacGPURenderer {
      */
     bool (*range_busy_r200)(void *opaque, uint64_t lo, uint64_t hi,
                             bool write_access);
+
+    /*
+     * How many times GPU work has failed so far (a command buffer that
+     * ended in error, a failed submission, a lost device).  A transfer
+     * that must not report failed work as done compares it before and
+     * after.  Optional.
+     */
+    uint64_t (*gpu_failures)(void *opaque);
 
     void (*fill_notify_r200)(void *opaque, uint32_t offset, uint32_t pitch,
                              uint32_t x, uint32_t y, uint32_t w, uint32_t h,
