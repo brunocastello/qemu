@@ -254,6 +254,7 @@ static struct {
     GQueue *waitq;              /* VkWaitItem */
     bool thread_started;
 
+    uint64_t failures;          /* failed submissions and fence waits (gpu_failures) */
     uint64_t stat_draws, stat_passes, stat_uploads, stat_writebacks, stat_flushes;
 } V;
 
@@ -751,7 +752,9 @@ static void *vk_waiter(void *opaque)
         VkWaitItem *it = g_queue_peek_head(V.waitq);
         qemu_mutex_unlock(&V.lock);
 
-        vkWaitForFences(V.dev, 1, &it->fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(V.dev, 1, &it->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            qatomic_inc(&V.failures);
+        }
         vk_set_done(it->seq);
         if (it->done) {
             it->done(it->arg, it->seq);
@@ -1357,6 +1360,7 @@ static uint32_t vk_commit(void (*done)(void *, uint32_t), void *arg)
     };
     VkResult r = vkQueueSubmit(V.queue, 1, &si, b->fence);
     if (r != VK_SUCCESS) {
+        qatomic_inc(&V.failures);
         vk_fail("vkQueueSubmit failed (VkResult %d)", (int)r);
     }
     b->state = 2;
@@ -1396,7 +1400,9 @@ static bool vk_flush_r200(void *opaque)
         return false;
     }
     /* A barrier opens every batch, so the newest finishing means all did. */
-    vkWaitForFences(V.dev, 1, &newest->fence, VK_TRUE, UINT64_MAX);
+    if (vkWaitForFences(V.dev, 1, &newest->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        qatomic_inc(&V.failures);
+    }
     vk_set_done(newest->seq);
     V.stat_flushes++;
     return true;
@@ -2304,6 +2310,11 @@ static int vk_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
 
 /* ---- the renderer ----------------------------------------------------- */
 
+static uint64_t vk_gpu_failures(void *opaque)
+{
+    return qatomic_read(&V.failures);
+}
+
 static void *vk_init(uint8_t *vram_ptr, uint64_t vram_size)
 {
     void *map;
@@ -2345,6 +2356,7 @@ static PPCMacGPURenderer vulkan_renderer = {
     .flush_r200       = vk_flush_r200,
     .submit_r200      = vk_submit_r200,
     .range_busy_r200  = vk_range_busy_r200,
+    .gpu_failures     = vk_gpu_failures,
     .set_dirty_source = vk_set_dirty_source,
     .get_caps         = vk_get_caps,
 };
