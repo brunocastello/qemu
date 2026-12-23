@@ -48,6 +48,7 @@ blobs = [
   'openbios-sparc64',
   'openbios-ppc',
   'openbios-ppc-r300',
+  'openbios-ppc-g5',
   'openbios-ppc-rv250',
   'QEMU,tcx.bin',
   'QEMU,cgthree.bin',
