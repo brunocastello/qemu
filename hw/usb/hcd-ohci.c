@@ -1356,13 +1356,34 @@ static void ohci_set_frame_interval(OHCIState *ohci, uint16_t val)
     ohci->fi = val;
 }
 
+static void ohci_attach(USBPort *port1);
+static void ohci_child_detach(USBPort *port1, USBDevice *dev);
+
 static void ohci_port_power(OHCIState *ohci, int i, int p)
 {
+    OHCIPort *port = &ohci->rhport[i];
+    USBDevice *dev = port->port.dev;
+
     if (p) {
-        ohci->rhport[i].ctrl |= OHCI_PORT_PPS;
+        bool powered = port->ctrl & OHCI_PORT_PPS;
+
+        port->ctrl |= OHCI_PORT_PPS;
+        /*
+         * Removing port power cleared CurrentConnectStatus.  A device that is
+         * still plugged in is detected again when the power comes back.
+         */
+        if (!powered && !(port->ctrl & OHCI_PORT_CCS) &&
+            dev && dev->attached) {
+            ohci_attach(&port->port);
+        }
     } else {
-        ohci->rhport[i].ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS |
-                                  OHCI_PORT_PSS | OHCI_PORT_PRS);
+        if ((port->ctrl & OHCI_PORT_CCS) && dev && dev->attached) {
+            /* The device loses its power, and with it its state */
+            ohci_child_detach(&port->port, dev);
+            usb_device_reset(dev);
+        }
+        port->ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS | OHCI_PORT_PES |
+                        OHCI_PORT_PSS | OHCI_PORT_PRS);
     }
 }
 

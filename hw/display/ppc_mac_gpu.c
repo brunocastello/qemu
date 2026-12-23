@@ -1475,6 +1475,22 @@ static void r200_programmed_mode(PPCMacGPUState *s, uint32_t *width,
     }
 }
 
+/*
+ * Is dst_pitch already recorded for the programmed mode? s->disp cannot tell:
+ * it is the mode of the last display update, and the guest may have changed
+ * mode more than once since.
+ */
+static bool r200_present_pitch_is(PPCMacGPUState *s, uint32_t dst_pitch)
+{
+    uint32_t w, h, bpp;
+
+    r200_programmed_mode(s, &w, &h, &bpp);
+    return s->disp_stride_override_active &&
+           s->disp_stride_override_value == dst_pitch &&
+           s->disp_stride_override_size == (w << 16 | h) &&
+           s->disp_stride_override_bpp == bpp;
+}
+
 static void r200_set_present_pitch(PPCMacGPUState *s, uint32_t dst_pitch)
 {
     uint32_t w, h, bpp, min;
@@ -2681,7 +2697,89 @@ static void r300_ap0s_update(PPCMacGPUState *s);
 static void r300_surface_changed(PPCMacGPUState *s);
 static void r300_zconv(PPCMacGPUState *s, bool to_card);
 
-/* Raw guest GPU memory (VRAM or AGP), bytes as they lie. */
+static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s, uint32_t gpu_addr,
+                                        hwaddr *phys_addr);
+static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s, uint32_t gpu_addr,
+                                      hwaddr *phys_addr);
+
+/*
+ * Where an R300 address goes, as the card's memory controller decides it:
+ * the VRAM MC_FB_LOCATION reports, else the AGP aperture (MC_AGP_LOCATION),
+ * else the PCI GART (AIC_LO_ADDR..AIC_HI_ADDR, when AIC_CNTL enables it).
+ * The device has 4 MB more VRAM than it reports, and Apple's R300 driver
+ * starts the PCI GART right there, so an address can be below vram_size
+ * and still be system memory.
+ *
+ * r300_span(a, len, lo, last): the len bytes at a lie in [lo, last], with
+ * no arithmetic that can wrap.
+ */
+static bool r300_span(uint64_t a, uint64_t len, uint64_t lo, uint64_t last)
+{
+    return len && lo <= last && a >= lo && a <= last && len - 1 <= last - a;
+}
+
+/* The VRAM MC_FB_LOCATION reports, as [*lo, *last]; false if none. */
+static bool r300_fb_range(PPCMacGPUState *s, uint64_t *lo, uint64_t *last)
+{
+    uint32_t fb = s->regs.mc_fb_location;
+    uint64_t top = ((uint64_t)(fb >> 16) << 16) | 0xFFFF;
+
+    *lo = (uint64_t)(fb & 0xFFFF) << 16;
+    if (top < *lo || !s->vram_size) {
+        return false;
+    }
+    *last = MIN(top, *lo + s->vram_size - 1);
+    return true;
+}
+
+static bool r300_in_fb(PPCMacGPUState *s, uint32_t a, uint64_t len)
+{
+    uint64_t lo, last;
+
+    return r300_fb_range(s, &lo, &last) && r300_span(a, len, lo, last);
+}
+
+static bool r300_in_agp(PPCMacGPUState *s, uint32_t a, uint64_t len)
+{
+    uint32_t agp = s->regs.mc_agp_location;
+
+    return agp && r300_span(a, len, (uint64_t)(agp & 0xFFFF) << 16,
+                            ((uint64_t)(agp >> 16) << 16) | 0xFFFF);
+}
+
+static bool r300_in_aic(PPCMacGPUState *s, uint32_t a, uint64_t len)
+{
+    return (s->regs.aic_ctrl & 1) &&
+           r300_span(a, len, s->regs.aic_lo_addr, s->regs.aic_hi_addr);
+}
+
+/*
+ * The n bytes at a as system memory: none of them in VRAM, all of them in
+ * the aperture a is in (AGP before the PCI GART).  Ranges only.
+ */
+static bool r300_sys_span(PPCMacGPUState *s, uint32_t a, uint32_t n)
+{
+    uint64_t lo, last;
+
+    if (!n || (r300_fb_range(s, &lo, &last) && a <= last && a + (uint64_t)n - 1 >= lo)) {
+        return false;
+    }
+    return r300_in_agp(s, a, 1) ? r300_in_agp(s, a, n) : r300_in_aic(s, a, n);
+}
+
+/* The same, within one page, translated through that aperture alone. */
+static bool r300_sys_chunk(PPCMacGPUState *s, uint32_t a, uint32_t n,
+                           hwaddr *phys)
+{
+    if (!r300_sys_span(s, a, n)) {
+        return false;
+    }
+    return r300_in_agp(s, a, 1) ? ppc_mac_gpu_agp_translate(s, a, phys)
+                                : ppc_mac_gpu_gart_translate(s, a, phys);
+}
+
+/* Raw guest GPU memory (VRAM, else system memory as r300_sys_chunk takes
+ * it), bytes as they lie. */
 static bool r300_read_raw(void *opaque, uint32_t gpu_addr, void *dst,
                           uint32_t len)
 {
@@ -2689,18 +2787,35 @@ static bool r300_read_raw(void *opaque, uint32_t gpu_addr, void *dst,
     uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
     uint8_t *out = dst;
 
-    if (gpu_addr >= fb_base && (uint64_t)gpu_addr - fb_base + len <= s->vram_size) {
+    if (r300_in_fb(s, gpu_addr, len)) {
         memcpy(dst, (uint8_t *)memory_region_get_ram_ptr(&s->vram) +
                     (gpu_addr - fb_base), len);
         return true;
     }
+    if (!len || (uint64_t)gpu_addr + len > 0x100000000ull) {
+        return false;
+    }
     while (len) {
-        uint8_t *page = r200_agp_page(s, gpu_addr);
         uint32_t n = MIN(len, 0x1000 - (gpu_addr & 0xFFF));
-        if (!page) {
+        hwaddr phys;
+        if (!r300_sys_span(s, gpu_addr, n)) {
             return false;
         }
-        memcpy(out, page + (gpu_addr & 0xFFF), n);
+        /*
+         * Vertex fetch reads here a few dwords at a time, so the page comes
+         * from r200_agp_page's cache, not a page-table walk per read.  It
+         * tries AGP, then the PCI GART: the same choice as r300_sys_chunk
+         * unless the two apertures overlap, which takes the slow way.
+         */
+        uint8_t *page = r300_in_agp(s, gpu_addr, 1) && r300_in_aic(s, gpu_addr, 1)
+                        ? NULL : r200_agp_page(s, gpu_addr);
+        if (page) {
+            memcpy(out, page + (gpu_addr & 0xFFF), n);
+        } else if (!r300_sys_chunk(s, gpu_addr, n, &phys) ||
+                   address_space_read(&address_space_memory, phys,
+                                      MEMTXATTRS_UNSPECIFIED, out, n) != MEMTX_OK) {
+            return false;
+        }
         out += n;
         gpu_addr += n;
         len -= n;
@@ -2708,10 +2823,33 @@ static bool r300_read_raw(void *opaque, uint32_t gpu_addr, void *dst,
     return true;
 }
 
-static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s, uint32_t gpu_addr,
-                                        hwaddr *phys_addr);
-static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s, uint32_t gpu_addr,
-                                      hwaddr *phys_addr);
+static bool r300_in_sysmem(PPCMacGPUState *s, uint32_t a)
+{
+    return !r300_in_fb(s, a, 1) && (r300_in_agp(s, a, 1) || r300_in_aic(s, a, 1));
+}
+
+/* Copy len bytes between host memory and system memory at GPU address a,
+ * page by page, every page as r300_sys_chunk takes it. */
+static bool r300_sysmem_rw(PPCMacGPUState *s, uint32_t a, uint8_t *buf,
+                           uint64_t len, bool to_guest)
+{
+    if (!len || (uint64_t)a + len > 0x100000000ull) {
+        return false;
+    }
+    while (len) {
+        uint32_t n = MIN(len, 0x1000 - (a & 0xFFF));
+        hwaddr phys;
+        if (!r300_sys_chunk(s, a, n, &phys) ||
+            address_space_rw(&address_space_memory, phys, MEMTXATTRS_UNSPECIFIED,
+                             buf, n, to_guest) != MEMTX_OK) {
+            return false;
+        }
+        a += n;
+        buf += n;
+        len -= n;
+    }
+    return true;
+}
 
 /* A dword the card writes back to guest GPU memory (VRAM or AGP/GART),
  * bytes as given (lowest address first). */
@@ -2719,9 +2857,8 @@ static bool r300_write_raw(PPCMacGPUState *s, uint32_t gpu_addr,
                            const uint8_t bytes[4])
 {
     uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
-    hwaddr phys;
 
-    if (gpu_addr >= fb_base && (uint64_t)gpu_addr - fb_base + 4 <= s->vram_size) {
+    if (r300_in_fb(s, gpu_addr, 4)) {
         uint64_t off = gpu_addr - fb_base;
         /* Only batched work that touches these four bytes has to finish
          * first; a write-back next to rendering keeps the GPU running. */
@@ -2730,12 +2867,7 @@ static bool r300_write_raw(PPCMacGPUState *s, uint32_t gpu_addr,
         ppc_vram_dirty_e0(s, off, 4);
         return true;
     }
-    if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
-        ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
-        cpu_physical_memory_write(phys, bytes, 4);
-        return true;
-    }
-    return false;
+    return r300_sysmem_rw(s, gpu_addr, (uint8_t *)bytes, 4, true);
 }
 
 /* The card's endian swap modes (VC_SWAP, DEPTHENDIAN, ...). */
@@ -2822,12 +2954,18 @@ static void r300_zmask_clear(PPCMacGPUState *s)
         rows = s->r3_zb_height;
     }
     rows *= r300_zb_samples(s, off);
-    if (off < fb_base || !bpr || !rows) {
+    uint64_t fb_lo, fb_last;
+    if (!bpr || !rows || !r300_in_fb(s, off, 1) ||
+        !r300_fb_range(s, &fb_lo, &fb_last)) {
         return;
     }
     off -= fb_base;
-    if (off + bpr * rows > s->vram_size) {
-        rows = (s->vram_size - off) / bpr;
+    /* Only the VRAM MC_FB_LOCATION reports (off is inside it). */
+    if (bpr * rows > fb_last - fb_lo + 1 - off) {
+        rows = (fb_last - fb_lo + 1 - off) / bpr;
+    }
+    if (!rows) {
+        return;
     }
     r200_vram_access(s, off, off + bpr * rows, true, 7);
     r200_pattern_fill(vram + off, bpr * rows, v, bpp);
@@ -2874,13 +3012,19 @@ static void r300_cmask_clear(PPCMacGPUState *s)
     }
     bpr = (uint64_t)(pitch & 0x3FFE) * bpp;
     rows = rows > 1440 ? rows - 1440 + 1 : 0;
-    if (off < fb_base || !bpr || !rows) {
+    uint64_t fb_lo, fb_last;
+    if (!bpr || !rows || !r300_in_fb(s, off, 1) ||
+        !r300_fb_range(s, &fb_lo, &fb_last)) {
         return;
     }
     off -= fb_base;
     rows *= r300_cb_samples(s, off);     /* every sample's rows */
-    if (off + bpr * rows > s->vram_size) {
-        rows = (s->vram_size - off) / bpr;
+    /* Only the VRAM MC_FB_LOCATION reports (off is inside it). */
+    if (bpr * rows > fb_last - fb_lo + 1 - off) {
+        rows = (fb_last - fb_lo + 1 - off) / bpr;
+    }
+    if (!rows) {
+        return;
     }
     r200_vram_access(s, off, off + bpr * rows, true, 8);
     /* The byte-order model stores COLORENDIAN 0 colour buffers in VRAM as
@@ -2902,11 +3046,13 @@ static void r300_cmask_clear(PPCMacGPUState *s)
     }
 }
 
+/* An address and length inside the VRAM MC_FB_LOCATION reports, as an
+ * offset into VRAM (r300_in_fb). */
 static bool r300_to_vram(PPCMacGPUState *s, uint32_t *addr, uint64_t len)
 {
     uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
 
-    if (*addr < fb_base || (uint64_t)*addr - fb_base + len > s->vram_size) {
+    if (!r300_in_fb(s, *addr, len)) {
         return false;
     }
     *addr -= fb_base;
@@ -3320,6 +3466,287 @@ static bool r300_e0_has(PPCMacGPUState *s, uint32_t addr)
     return false;
 }
 
+/*
+ * A colour buffer in system memory, drawn in the private staging
+ * (stage_size bytes after vram_size, which only the renderer reaches) and
+ * copied between there and the guest's pages.  The pages are translated
+ * when the transfer starts.  The result is copied back only if, once the
+ * draw has been waited for, the device was not reset, no GPU work failed
+ * and every page still translates to the same place: a cancelled
+ * transfer leaves the pages as they were, which the guest sees as a
+ * readback that did not happen, never as a successful one.
+ */
+typedef struct R300SysXfer {
+    uint32_t gpu;               /* the colour buffer's GPU address */
+    uint64_t off, len;          /* where in the staging, and how much */
+    uint32_t resets;            /* reset_count when it started */
+    uint64_t failures;          /* gpu_failures when it started */
+    uint32_t n;                 /* entries in phys */
+    hwaddr *phys;               /* each page-bounded chunk's guest address */
+} R300SysXfer;
+
+static uint64_t r300_gpu_failures(PPCMacGPUState *s)
+{
+    return s->renderer && s->renderer->gpu_failures ?
+           s->renderer->gpu_failures(s->renderer_opaque) : 0;
+}
+
+/* Translate every chunk, or with check, translate again and compare. */
+static bool r300_xfer_map(PPCMacGPUState *s, R300SysXfer *x, bool check)
+{
+    uint32_t a = x->gpu;
+    uint64_t left = x->len;
+
+    for (uint32_t i = 0; left; i++) {
+        uint32_t n = MIN(left, 0x1000 - (a & 0xFFF));
+        hwaddr phys;
+        if (i >= x->n || !r300_sys_chunk(s, a, n, &phys) ||
+            (check && phys != x->phys[i])) {
+            return false;
+        }
+        x->phys[i] = phys;
+        a += n;
+        left -= n;
+    }
+    return true;
+}
+
+static bool r300_xfer_copy(R300SysXfer *x, uint8_t *stage, bool to_guest)
+{
+    uint32_t a = x->gpu;
+    uint64_t left = x->len, pos = 0;
+
+    for (uint32_t i = 0; left; i++) {
+        uint32_t n = MIN(left, 0x1000 - (a & 0xFFF));
+        if (address_space_rw(&address_space_memory, x->phys[i],
+                             MEMTXATTRS_UNSPECIFIED, stage + pos, n,
+                             to_guest) != MEMTX_OK) {
+            return false;
+        }
+        a += n;
+        pos += n;
+        left -= n;
+    }
+    return true;
+}
+
+/*
+ * Before the draw: wait for earlier work on the staging, then load it
+ * from the pages, so what the draw does not touch (masks, blending,
+ * uncovered pixels) comes back unchanged.
+ */
+static bool r300_xfer_begin(PPCMacGPUState *s, R300SysXfer *x, uint8_t *vram)
+{
+    if (!x->len || (uint64_t)x->gpu + x->len > 0x100000000ull) {
+        return false;
+    }
+    x->n = x->len / 0x1000 + 2;
+    x->phys = g_new(hwaddr, x->n);
+    r200_vram_access(s, x->off, x->off + x->len, true, 9);  /* may let go of the BQL */
+    x->resets = s->reset_count;
+    x->failures = r300_gpu_failures(s);
+    if (!r300_xfer_map(s, x, false) || !r300_xfer_copy(x, vram + x->off, false)) {
+        return false;
+    }
+    /* Tell a renderer that keeps copies (Vulkan) that the CPU wrote it. */
+    if (s->stage_dirty_hi > s->stage_dirty_lo) {
+        s->stage_dirty_lo = MIN(s->stage_dirty_lo, x->off);
+        s->stage_dirty_hi = MAX(s->stage_dirty_hi, x->off + x->len);
+    } else {
+        s->stage_dirty_lo = x->off;
+        s->stage_dirty_hi = x->off + x->len;
+    }
+    r300_e0_forget(x->off, x->off + x->len);
+    return true;
+}
+
+/* After the draw: wait for it to reach the staging, then copy it out. */
+static void r300_xfer_end(PPCMacGPUState *s, R300SysXfer *x, uint8_t *vram)
+{
+    r200_vram_access(s, x->off, x->off + x->len, false, 9); /* may let go of the BQL */
+    if (s->reset_count != x->resets) {
+        r300_warn_once("system-memory colour buffer not copied back: device reset", NULL);
+    } else if (r300_gpu_failures(s) != x->failures) {
+        r300_warn_once("system-memory colour buffer not copied back: GPU work failed", NULL);
+    } else if (!r300_xfer_map(s, x, true)) {
+        r300_warn_once("system-memory colour buffer not copied back: pages remapped", NULL);
+    } else if (!r300_xfer_copy(x, vram + x->off, true)) {
+        r300_warn_once("system-memory colour buffer not copied back: copy failed", NULL);
+    }
+}
+
+/*
+ * A colour buffer in VRAM that the renderer cannot draw where it is
+ * (PPC_MAC_GPU_DRAW_REMAP).  The emulator keeps a colour buffer in plain
+ * rows whatever its tiling field says (the driver marks the ones below
+ * micro-tiled), and Metal maps it as a linear texture, whose address and
+ * bytes a row must be multiples of an alignment: 16 bytes on the M1 Max it
+ * was measured on.  An 8-pixel 8-bit surface has 8-byte rows.  The Mac OS X
+ * driver draws into one for glTexSubImage2D on an 8-texel-wide level of an
+ * 8-bit texture, and the draw was dropped: the update never reached the
+ * texture.
+ *
+ * It is drawn in the private staging instead, around the waits a
+ * system-memory colour buffer has (R300SysXfer above), in rows of a
+ * multiple of R300_STAGE_ROW bytes.  That alignment is chosen to be
+ * generous, not one every renderer promises: a renderer that still cannot
+ * map the buffer hands it back again, and it is dropped.  The buffer's rows
+ * are loaded first, so what the draw leaves alone (uncovered pixels, masks,
+ * blending) comes back as it was; and only the buffer's own bytes are
+ * copied back, none of the staging's longer rows and nothing outside the
+ * buffer -- the next mip level starts right after it.  The copy back is
+ * suppressed, as there, after a device reset or failed GPU work, checked
+ * after the last wait.
+ *
+ * Only what the driver was seen to do: one single-sample target
+ * without a depth buffer.  Anything else stays dropped.  Two waits for the
+ * renderer a draw, so the count, how many were copied back, and the time
+ * are logged.
+ *
+ * The staging also serves 8-bit colour buffers (lanes).  VRAM here is the
+ * card's memory through aperture 0's 32-bit swap, so the card's byte c is at
+ * c ^ 3: 8-bit textures are read that way, and host data and copies out of
+ * system memory store them that way.  The renderer writes pixel c at byte c,
+ * so the rows are converted on the way in and out.  (Tiger's GL driver
+ * uploads 8-bit textures by drawing them into place: the Y, Cb and Cr planes
+ * of a browser's video came out with every four columns mirrored.)
+ */
+#define R300_STAGE_ROW 256u
+
+/* Copy a row of whole words, exchanging bytes c and c ^ 3 with lanes. */
+static void r300_stage_row(uint8_t *dst, const uint8_t *src, uint32_t n,
+                           bool lanes)
+{
+    if (!lanes) {
+        memcpy(dst, src, n);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i += 4) {
+        stl_he_p(dst + i, bswap32(ldl_he_p(src + i)));
+    }
+}
+
+/* An 8-bit colour buffer in VRAM that r300_draw_staged can convert. */
+static bool r300_lanes_target(PPCMacGPUState *s, const R300DrawPacket *pkt)
+{
+    uint64_t row = ROUND_UP(pkt->rt_pitch * pkt->rt_bpp, R300_STAGE_ROW);
+
+    if (pkt->rt_bpp != 1 || !r300_endian_model() ||
+        (r300_reg(s->r3, 0x4E38) >> 19) & 3) {      /* COLORENDIAN */
+        return false;
+    }
+    if (pkt->num_cb > 1 || pkt->aa_samples > 1 || pkt->depth.attach ||
+        pkt->rt_pitch % 4 || pkt->rt_gpu_addr % 4 ||
+        row * pkt->rt_height > s->stage_size) {
+        r300_warn_once("8-bit colour buffer drawn without its byte order", NULL);
+        return false;
+    }
+    return true;
+}
+
+static int r300_draw_staged(PPCMacGPUState *s, uint8_t *vram,
+                            R300DrawPacket *pkt, bool lanes)
+{
+    static uint64_t count, copied, usec;
+    uint32_t dst = pkt->rt_gpu_addr, pitch = pkt->rt_pitch;
+    uint32_t row = pitch * pkt->rt_bpp, rows = pkt->rt_height;
+    uint32_t srow = ROUND_UP(row, R300_STAGE_ROW);
+    /* the rows the draw can touch */
+    uint32_t y0 = MIN(pkt->scissor[1], rows), y1 = MIN(pkt->scissor[3], rows);
+    uint64_t off = s->vram_size, len = (uint64_t)srow * rows;
+    uint32_t resets = s->reset_count;
+    int64_t t0 = g_get_monotonic_time();
+    const char *why =
+        !s->stage_size ? "colour buffer not drawn: not where the renderer can "
+                         "draw it, and no private staging" :
+        pkt->num_cb > 1 ? "colour buffer not drawn: not where the renderer can "
+                          "draw it, and several targets" :
+        pkt->aa_samples > 1 ? "colour buffer not drawn: not where the renderer "
+                              "can draw it, and multisampled" :
+        pkt->depth.attach ? "colour buffer not drawn: not where the renderer can "
+                            "draw it, and it has a depth buffer" :
+        !len || len > s->stage_size ? "colour buffer not drawn: not where the "
+                                      "renderer can draw it, and larger than the staging" :
+        NULL;
+    int rr;
+
+    if (why) {
+        r300_warn_once(why, NULL);
+        return -1;
+    }
+    /* Earlier work on the staging, and earlier drawing into the buffer:
+     * both may let go of the BQL, and a reset meanwhile makes the packet
+     * stale (see r300_xfer_begin). */
+    r200_vram_access(s, off, off + len, true, 9);
+    r200_vram_access(s, dst, dst + (uint64_t)row * rows, false, 9);
+    if (s->reset_count != resets) {
+        r300_warn_once("colour buffer not drawn in the staging: device reset", NULL);
+        return -1;
+    }
+    uint64_t failures = r300_gpu_failures(s);
+    for (uint32_t y = y0; y < y1; y++) {
+        r300_stage_row(vram + off + (uint64_t)y * srow,
+                       vram + dst + (uint64_t)y * row, row, lanes);
+    }
+    if (s->stage_dirty_hi > s->stage_dirty_lo) {    /* as r300_xfer_begin */
+        s->stage_dirty_lo = MIN(s->stage_dirty_lo, off);
+        s->stage_dirty_hi = MAX(s->stage_dirty_hi, off + len);
+    } else {
+        s->stage_dirty_lo = off;
+        s->stage_dirty_hi = off + len;
+    }
+    r300_e0_forget(off, off + len);
+
+    pkt->rt_gpu_addr = off;
+    pkt->rt_pitch = srow / pkt->rt_bpp;     /* rt_width stays the buffer's */
+    rr = s->renderer->draw_r300(s->renderer_opaque, vram,
+                                s->vram_size + s->stage_size, pkt);
+    pkt->rt_gpu_addr = dst;
+    pkt->rt_pitch = pitch;
+    if (rr < 0) {
+        return -1;                          /* PPC_MAC_GPU_DRAW_REMAP again: no */
+    }
+    /* The draw; then a write to VRAM from this side, so whatever still reads
+     * or draws the buffer's bytes goes first.  Either wait may finish other
+     * work, and with it learn of a reset or a failure: the checks come after
+     * both. */
+    r200_vram_access(s, off, off + len, false, 9);
+    r200_vram_access(s, dst, dst + (uint64_t)row * rows, true, 9);
+    bool back = false;
+    if (s->reset_count != resets) {
+        r300_warn_once("staged colour buffer not copied back: device reset", NULL);
+    } else if (r300_gpu_failures(s) != failures) {
+        r300_warn_once("staged colour buffer not copied back: GPU work failed", NULL);
+    } else {
+        for (uint32_t y = y0; y < y1; y++) {
+            r300_stage_row(vram + dst + (uint64_t)y * row,
+                           vram + off + (uint64_t)y * srow, row, lanes);
+        }
+        if (y1 > y0) {                      /* texture caches */
+            memory_region_set_dirty(&s->vram, dst + (uint64_t)y0 * row,
+                                    (uint64_t)row * (y1 - y0));
+        }
+        back = true;
+    }
+    usec += g_get_monotonic_time() - t0;
+    count++;
+    copied += back;
+    if (count == 1) {
+        qemu_log("ppc-mac-gpu r300: colour buffer %06x (%ux%u, %u B a row) %s: "
+                 "drawn in the private staging, %s (%.2f ms)\n",
+                 dst, pkt->rt_width, rows, row,
+                 lanes ? "has 8-bit pixels" : "is not where the renderer can draw it",
+                 back ? "copied back" : "NOT copied back", usec / 1000.0);
+    }
+    if (count == 2 || count == 10 || count == 100 || count % 1000 == 0) {
+        qemu_log("ppc-mac-gpu r300: %llu colour buffers drawn in the staging "
+                 "so far, %llu copied back, %.1f ms in all\n",
+                 (unsigned long long)count, (unsigned long long)copied,
+                 usec / 1000.0);
+    }
+    return rr;
+}
+
 static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                         uint32_t body_dw, const R300Indices *idx)
 {
@@ -3374,12 +3801,24 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                     r300_reg(s->r3, 0x43E4), r300_reg(s->r3, 0x4F00),
                     r300_reg(s->r3, 0x4E04), r300_reg(s->r3, 0x4E0C));
         }
-        seq_log("R3D  rt=%06x/%u tex0=%s%06x %ux%u/%u vf=%08x v0=%08x %08x",
-                r300_reg(s->r3, 0x4E28) & ~0x1Fu,
-                (r300_reg(s->r3, 0x4E38) & 0x3FFE) * 4,
+        /* Pitches in pixels and in bytes: the colour buffer's from its
+         * format (an 8-bit target's row is a quarter of a 32-bit one's).
+         * The texture's registers raw, and TX_FORMAT2's pitch field as
+         * encoded (+1, texels): the sampler uses it only with TX_PITCH_EN,
+         * TX_FORMAT0 bit 31. */
+        uint32_t cp = r300_reg(s->r3, 0x4E38), ofmt = r300_reg(s->r3, 0x46A4);
+        uint32_t cbpp = 0;
+        r300_cb_view((cp >> 21) & 0xF, ofmt, &cbpp);
+        seq_log("R3D  rt=%06x colorpitch=%08x fmt=%u endian=%u tile=%u %uB/px "
+                "pitch=%upx=%uB outfmt=%08x tex0=%s%06x txoffset=%08x %ux%u "
+                "f2pitch=%u f0=%08x f1=%08x f2=%08x vf=%08x v0=%08x %08x",
+                r300_reg(s->r3, 0x4E28) & ~0x1Fu, cp, (cp >> 21) & 0xF,
+                (cp >> 19) & 3, (cp >> 16) & 7, cbpp, cp & 0x3FFE,
+                (cp & 0x3FFE) * cbpp, ofmt,
                 (r300_reg(s->r3, 0x4104) & 1) ? "" : "(off)",
-                r300_reg(s->r3, 0x4540) & ~0x1Fu, (f0 & 0x7FF) + 1,
-                ((f0 >> 11) & 0x7FF) + 1, ((f2 & 0x3FFF) + 1) * 4,
+                r300_reg(s->r3, 0x4540) & ~0x1Fu, r300_reg(s->r3, 0x4540),
+                (f0 & 0x7FF) + 1, ((f0 >> 11) & 0x7FF) + 1, (f2 & 0x3FFF) + 1,
+                f0, r300_reg(s->r3, 0x44C0), f2,
                 body_dw ? d[0] : 0, body_dw > 1 ? d[1] : 0,
                 body_dw > 2 ? d[2] : 0);
     }
@@ -3478,8 +3917,48 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
     if (pkt.warn & R300_WARN_FLOW)     r300_warn_once("vertex program flow control ran away", NULL);
 
     uint32_t ns = pkt.aa_samples;
-    if (!r300_to_vram(s, &pkt.rt_gpu_addr,
-                      (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns)) {
+    /*
+     * A colour buffer in system memory.  Apple's GL driver reads pixels back
+     * (glReadPixels, colour or depth) by drawing the buffer as a texture into
+     * a colour buffer in PCI GART pages, which it then copies from.  The
+     * renderers draw only into memory they own, so such a draw goes to the
+     * private staging and is copied around draw_r300 below (R300SysXfer).
+     * Only what that path does is taken -- one linear, single-sample target,
+     * no AA resolve, that fits the staging; anything else is dropped, as all
+     * of them were before.
+     */
+    R300SysXfer sys = { 0 };
+    if (r300_in_sysmem(s, pkt.rt_gpu_addr)) {
+        uint64_t len = (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height;
+        const char *why =
+            !s->stage_size || !s->renderer || !s->renderer->draw_r300 ?
+                "system-memory colour buffer not drawn: no private staging" :
+            pkt.num_cb > 1 ? "system-memory colour buffer not drawn: several targets" :
+            ns > 1 ? "system-memory colour buffer not drawn: multisampled" :
+            (r300_reg(s->r3, 0x4E88) & 1) ?             /* RB3D_AARESOLVE_CTL */
+                "system-memory colour buffer not drawn: AA resolve" :
+            (r300_reg(s->r3, 0x4E38) >> 16) & 7 ?       /* COLORPITCH tiling */
+                "system-memory colour buffer not drawn: tiled" :
+            !len || len > s->stage_size ?
+                "system-memory colour buffer not drawn: larger than the staging" : NULL;
+        if (why) {
+            r300_warn_once(why, NULL);
+            r300_draw_free(&pkt);
+            return;
+        }
+        static bool said;
+        if (!said) {
+            said = true;
+            qemu_log("ppc-mac-gpu r300: colour buffer in system memory at %08x "
+                     "(%ux%u), drawn in private staging and copied out\n",
+                     pkt.rt_gpu_addr, pkt.rt_width, pkt.rt_height);
+        }
+        sys.gpu = pkt.rt_gpu_addr;
+        sys.off = s->vram_size;
+        sys.len = len;
+        pkt.rt_gpu_addr = sys.off;      /* a renderer VRAM offset, past the guest's */
+    } else if (!r300_to_vram(s, &pkt.rt_gpu_addr,
+                             (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns)) {
         r300_warn_once("colour buffer outside VRAM", NULL);
         r300_draw_free(&pkt);
         return;
@@ -3708,7 +4187,28 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             sync_each = getenv("R300_SYNC") != NULL;   /* debug: no batching */
         }
         r200_rate.gpu_vs += pkt.vs_glsl != NULL;
-        int rr = s->renderer->draw_r300(s->renderer_opaque, vram, s->vram_size, &pkt);
+        /* A colour buffer in system memory (above): load the staging, draw
+         * into it, copy it out -- all while this packet is processed, so
+         * before any later fence the guest waits on. */
+        bool sys_ok = !sys.len || r300_xfer_begin(s, &sys, vram);
+        if (!sys_ok) {
+            r300_warn_once("system-memory colour buffer not mapped", NULL);
+        }
+        bool lanes = !sys.len && r300_lanes_target(s, &pkt);
+        int rr = !sys_ok ? 0 :
+                 lanes ? r300_draw_staged(s, vram, &pkt, true) :
+                 s->renderer->draw_r300(s->renderer_opaque, vram,
+                                        s->vram_size + (sys.len ? s->stage_size : 0),
+                                        &pkt);
+        if (rr == PPC_MAC_GPU_DRAW_REMAP) {
+            /* (a system-memory buffer is in the staging already, rows as
+             * the guest's: not moved again) */
+            rr = sys.len ? -1 : r300_draw_staged(s, vram, &pkt, false);
+        }
+        if (sys.len && sys_ok && rr >= 0) {
+            r300_xfer_end(s, &sys, vram);
+        }
+        g_free(sys.phys);
         if (s->r3_dump && g_r300_arm_rt && pkt.rt_gpu_addr == g_r300_arm_rt) {
             fprintf(s->r3_dump, "   renderer -> %d\n", rr);
         }
@@ -3808,7 +4308,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
              * renderers that read the dirty log as CPU writes (Vulkan):
              * to them this would say the CPU overwrote what they drew. */
             uint64_t len = (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height;
-            if (!s->renderer->set_dirty_source) {
+            if (!s->renderer->set_dirty_source && !sys.len) {  /* staging is no VRAM page */
                 memory_region_set_dirty(&s->vram, pkt.rt_gpu_addr, len);
                 for (uint32_t k = 1; k < pkt.num_cb; k++) {
                     memory_region_set_dirty(&s->vram, pkt.cb[k].gpu_addr,
@@ -3828,7 +4328,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
              * at the card's 3D pitch (a multiple of 32 pixels): scan out
              * at that pitch, as the R200 path does for its present BLT. */
             if (pkt.rt_gpu_addr == s->disp.offset &&
-                pkt.rt_pitch * pkt.rt_bpp != s->disp.stride) {
+                !r200_present_pitch_is(s, pkt.rt_pitch * pkt.rt_bpp)) {
                 r200_set_present_pitch(s, pkt.rt_pitch * pkt.rt_bpp);
             }
         }
@@ -4378,6 +4878,27 @@ static inline uint32_t gmc_dst_bpp(uint32_t gmc)
 }
 
 /*
+ * RBBM_GUICNTL.HOST_DATA_SWAP (0x172C, bits 1:0): the byte swap the card
+ * applies to each HOST_DATA dword.  mc_vram_write32 stores raw bytes and VRAM
+ * holds a card dword as its big-endian bytes (aperture 0's 32-bit swap), so
+ * the dword to store is the swapped one, reversed: with a 32-bit swap, as it
+ * came.  Leopard's driver sets 2 for GL's byte arrays (glyphs, the Aqua
+ * pieces and the padlock of System Preferences) and 0 for Quartz's ARGB
+ * words (PowerFox's window); the 2D swaps 0x15D4 and 0x15D0 keep whatever
+ * the last copy left there and play no part.
+ *
+ * 16 bpp keeps the order it had: no such upload has been seen on the R300 to
+ * check the rule against.  Older cards keep the raw store.
+ */
+static uint32_t r300_host_dword(PPCMacGPUState *s, uint32_t val, uint32_t bpp)
+{
+    if (!s->r300 || bpp == 2) {
+        return val;
+    }
+    return bswap32(r300_swap_mode(val, s->r300_shadow[0x172C / 4]));
+}
+
+/*
  * Host data at fewer than 32 bpp: each dword carries 4/bpp pixels in memory
  * byte order (the same bytes the 32bpp path stores whole), and every row
  * starts on a fresh dword.  Returns false once the rectangle is complete.
@@ -4388,11 +4909,11 @@ static bool host_data_put_narrow(PPCMacGPUState *s, uint8_t *vram, uint32_t val,
                                  uint32_t *cx, uint32_t *cy)
 {
     /*
-     * 8-bit on the R300: the card takes the dword byte-reversed from how
-     * it arrives here (the 32bpp path stores it host-endian, which is
-     * VRAM's aperture-0 view), so its first pixel is the top byte, and
-     * the card's byte c sits at c ^ 3 in VRAM.
+     * 8-bit on the R300: val holds the card's dword byte-reversed (see
+     * r300_host_dword), so its first pixel is the top byte, and the card's
+     * byte c sits at c ^ 3 in VRAM.
      */
+    val = r300_host_dword(s, val, bpp);
     bool lanes = s->r300 && bpp == 1;
     for (int i = 0; i < 4; i += bpp) {
         if (*cy >= h) {
@@ -4534,15 +5055,7 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
         }
     }
 
-    /*
-     * A HOST_DATA register write is a value (the register block is
-     * little-endian, like the card), while mc_vram_write32 stores raw
-     * bytes and VRAM holds pixels as the CPU sees them, big-endian (as
-     * fill_vram_px stores a fill colour).  Stored as it came, Leopard's
-     * PowerFox toolbar (ARGB words through HOST_DATA) landed byte-reversed
-     * and its alpha showed in blue.
-     */
-    mc_vram_write32(s, vram, linear_addr, cpu_to_be32(val));
+    mc_vram_write32(s, vram, linear_addr, r300_host_dword(s, val, bpp));
 
     /* Advance cursor: left-to-right, then next row */
     s->host_data_cur_x++;
@@ -5876,7 +6389,8 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
                  "dst_swap=%u cp_rb_cntl=%08x 172c=%08x\n", dst_offset, dst_pitch,
                  dst_x, dst_y, blit_w, blit_h, gmc, s->regs.dp_datatype,
                  s->regs.dp_cntl, s->regs.surface_cntl, s->r300_src_swap,
-                 g_r300_dst_swap, s->regs.cp_rb_cntl, s->r300_shadow[0x172C / 4]);
+                 s->r300_shadow[0x15D0 / 4] & 3, s->regs.cp_rb_cntl,
+                 s->r300_shadow[0x172C / 4]);
     }
     if (src_type == 3) {
         s->host_data_offset = dst_offset;
@@ -9542,7 +10056,8 @@ static void ppc_mac_gpu_process_pm4(PPCMacGPUState *s,
                         uint64_t d_linear = (uint64_t)dst_offset +
                             (uint64_t)(dst_y + cy) * dst_pitch +
                             (uint64_t)(dst_x + cx) * bpp;
-                        mc_vram_write32(s, vram, d_linear, d[4 + dw]);
+                        mc_vram_write32(s, vram, d_linear,
+                                        r300_host_dword(s, d[4 + dw], bpp));
                         pix_idx++;
                     }
 
@@ -11449,7 +11964,8 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
          * that isn't handled by a specific case above gets returned from
          * shadow storage.  This lets ATIRadeon9700.kext read back any
          * R300 register it has written. */
-        if (addr < 0x5000 && is_r300_register((uint32_t)addr)) {
+        if (addr < 0x5000 && (is_r300_register((uint32_t)addr) ||
+                              (s->r300 && addr == 0x172C))) {   /* RBBM_GUICNTL */
             val = s->r300_shadow[(uint32_t)addr / 4];
             break;
         }
@@ -12597,7 +13113,8 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
         if (addr == 0x15D4) {
             s->r300_src_swap = val & 3;         /* see below */
         }
-        if (addr < 0x5000 && is_r300_register((uint32_t)addr)) {
+        if (addr < 0x5000 && (is_r300_register((uint32_t)addr) ||
+                              (s->r300 && addr == 0x172C))) {   /* RBBM_GUICNTL */
             s->r300_shadow[(uint32_t)addr / 4] = val;
             break;
         }
@@ -12628,7 +13145,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
 
         /* VAP/TCL and RBBM registers below 0x1C00 — store for readback.
          * 0x15C0 = VAP_OUTPUT_VTX_FMT_0, 0x15CC = VAP_VTX_STATE_CNTL,
-         * 0x1700 = RBBM_GUICNTL, 0x1704 = SE_TCL_TEX_PROC_CTL_0 */
+         * 0x1700 = (unnamed), 0x1704 = SE_TCL_TEX_PROC_CTL_0 */
         if (addr == 0x15C0 || addr == 0x15CC ||
             addr == 0x1700 || addr == 0x1704) {
             break;
@@ -13376,6 +13893,7 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
     PPCMacGPUState *s = PPC_MAC_GPU(dev);
 
     cp.epoch++;                 /* a CP thread mid-ring drops what it has */
+    s->reset_count++;
     memset(&s->regs, 0, sizeof(s->regs));
     memset(s->r300_surf, 0, sizeof(s->r300_surf));     /* no surfaces after a reset */
     s->r3_zconv = false;                /* nor a depth buffer converted for one */
@@ -13485,6 +14003,15 @@ static void ppc_mac_gpu_vram_dirty(void *arg, unsigned long *bitmap,
 {
     PPCMacGPUState *s = arg;
     const uint64_t pg = PPC_MAC_GPU_DIRTY_PAGE, chunk = 256 * pg;
+
+    if (s->stage_dirty_hi > s->stage_dirty_lo) {      /* private staging */
+        for (uint64_t p = s->stage_dirty_lo / pg;
+             p <= (s->stage_dirty_hi - 1) / pg && p < npages; p++) {
+            set_bit(p, bitmap);
+        }
+        s->stage_dirty_lo = s->stage_dirty_hi = 0;
+    }
+
     DirtyBitmapSnapshot *snap =
         memory_region_snapshot_and_clear_dirty(&s->vram, 0, s->vram_size,
                                                DIRTY_MEMORY_VGA);
@@ -13581,10 +14108,16 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
      * memory the GPU copies to and from.  Falls back to normal QEMU RAM
      * on other hosts.
      */
+    /*
+     * The renderer's VRAM allocation also holds the R300's private staging
+     * (stage_size, after vram_size): the guest's VRAM region below stops
+     * at vram_size, so nothing but the renderer reaches it.
+     */
+    uint64_t stage = s->r300 ? (uint64_t)s->sysmem_stage_kb * KiB : 0;
 #ifdef CONFIG_PPC_MAC_GPU_VULKAN
     if (want_vulkan) {
         s->metal_vram_ptr = ppc_mac_gpu_vulkan_alloc_vram(
-            s->vram_size, &s->metal_vram_opaque);
+            s->vram_size + stage, &s->metal_vram_opaque);
         if (!s->metal_vram_ptr) {
             error_setg(errp, "%s: renderer=vulkan unavailable: %s",
                        object_get_typename(obj), ppc_mac_gpu_vulkan_error());
@@ -13595,7 +14128,7 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
 #ifdef CONFIG_DARWIN
     if (!want_vulkan) {
         s->metal_vram_ptr = ppc_mac_gpu_metal_alloc_vram(
-            s->vram_size, &s->metal_vram_opaque);
+            s->vram_size + stage, &s->metal_vram_opaque);
         if (!s->metal_vram_ptr && rname) {
             error_setg(errp, "%s: renderer=metal unavailable: it needs an "
                        "Apple GPU (on an Intel Mac, use renderer=vulkan)",
@@ -13604,6 +14137,7 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
         }
     }
 #endif
+    s->stage_size = s->metal_vram_ptr ? stage : 0;
     if (s->metal_vram_ptr) {
         /* Zero-copy path: QEMU uses the MTLBuffer's memory directly */
         memory_region_init_ram_ptr(&s->vram, obj, "ppc-mac-gpu-vram",
@@ -14063,6 +14597,7 @@ static void ppc_mac_gpu_exit(PCIDevice *dev)
 
 static const Property ppc_mac_gpu_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", PPCMacGPUState, vram_size_mb, 128),
+    DEFINE_PROP_UINT32("sysmem-staging-kb", PPCMacGPUState, sysmem_stage_kb, 8192),
     DEFINE_PROP_BOOL("host-aspect-modes", PPCMacGPUState, host_aspect_modes, false),
     DEFINE_PROP_UINT32("xres", PPCMacGPUState, panel_w, 0),
     DEFINE_PROP_UINT32("yres", PPCMacGPUState, panel_h, 0),
