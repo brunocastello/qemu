@@ -104,6 +104,7 @@ static void r300_ww_log(const char *who, uint64_t off, uint64_t len,
 hwaddr uninorth_get_agp_gart_base(void);
 uint32_t uninorth_get_agp_gart_gen(void);
 bool uninorth_agp_gart_is_u3(void);
+bool uninorth_agp_pci_dma_translate(hwaddr bus, hwaddr *phys);
 
 /* ========================================================================
  * Blit path instrumentation — tracks which engine fires and when
@@ -2435,8 +2436,10 @@ static void ppc_mac_gpu_scratch_writeback_val(PPCMacGPUState *s, int reg_idx,
                       reg_idx, wb_val, off);
     } else {
         /* Straight out to memory, as a card whose translation is off does. */
-        address_space_write(&address_space_memory, wb_addr,
-                            MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
+        if (uninorth_agp_pci_dma_translate(wb_addr, &phys)) {
+            address_space_write(&address_space_memory, phys,
+                                MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
+        }
         gpu_debug_log("SCRATCH_WB reg%d=0x%x -> memory[0x%x]", reg_idx, wb_val,
                       wb_addr);
     }
@@ -2472,8 +2475,8 @@ static void ppc_mac_gpu_rptr_writeback(PPCMacGPUState *s)
             memcpy((uint8_t *)memory_region_get_ram_ptr(&s->vram) + off,
                    &wire_val, 4);
             ppc_vram_dirty_e0(s, off, 4);
-        } else {
-            address_space_write(&address_space_memory, addr,
+        } else if (uninorth_agp_pci_dma_translate(addr, &phys)) {
+            address_space_write(&address_space_memory, phys,
                                 MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
         }
         return;
@@ -4540,8 +4543,13 @@ static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s,
      */
     uint32_t pt_base = (s->r300 && s->r300_aic_pt_base) ? s->r300_aic_pt_base
                                                         : s->regs.aic_pt_base;
-    hwaddr pte_addr = (hwaddr)pt_base + page_idx * 4;
+    hwaddr pte_addr;
     uint32_t pte_raw = 0;
+    /* The table and its entries hold PCI bus addresses: DART ones on a G5. */
+    if (!uninorth_agp_pci_dma_translate((hwaddr)pt_base + page_idx * 4,
+                                        &pte_addr)) {
+        return false;
+    }
     MemTxResult r = address_space_read(
         &address_space_memory, pte_addr,
         MEMTXATTRS_UNSPECIFIED, &pte_raw, 4);
@@ -4557,8 +4565,9 @@ static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s,
     uint32_t pte_val = le32_to_cpu(pte_raw);
     hwaddr phys_page = (hwaddr)(pte_val & ~0xFFFU);
 
-    /* PTE must have a non-zero physical page to be valid */
-    if (phys_page == 0) {
+    /* PTE must have a non-zero page to be valid */
+    if (phys_page == 0 ||
+        !uninorth_agp_pci_dma_translate(phys_page, &phys_page)) {
         return false;
     }
 
@@ -4689,7 +4698,7 @@ static uint32_t *ppc_mac_gpu_read_ib_via_gart(PPCMacGPUState *s,
                                                 uint32_t ib_size_dw)
 {
     uint32_t *buf = g_malloc(ib_size_dw * 4);
-    AddressSpace *as = pci_get_address_space(&s->pci);
+    AddressSpace *as = &address_space_memory;
 
     /* One translation and one read per 4 KB page, not per dword. */
     for (uint32_t i = 0; i < ib_size_dw;) {
@@ -4978,7 +4987,7 @@ static void ppc_mac_gpu_host_data_write_sys(PPCMacGPUState *s, uint32_t val)
     if (bpp == 4 &&
         (ppc_mac_gpu_agp_translate(s, gpu, &phys) ||
          ppc_mac_gpu_gart_translate(s, gpu, &phys))) {
-        address_space_write(pci_get_address_space(&s->pci), phys,
+        address_space_write(&address_space_memory, phys,
                             MEMTXATTRS_UNSPECIFIED, b, 4);
     }
     if (++s->host_data_cur_x >= s->host_data_w) {
@@ -6274,7 +6283,7 @@ static void ppc_mac_gpu_2d_blit_to_gart(PPCMacGPUState *s, uint32_t src_offset,
         r200_vram_access(s, R200_ROWS(src_offset, src_pitch, src_y, h), false, 2);
     }
 
-    AddressSpace *as = pci_get_address_space(&s->pci);
+    AddressSpace *as = &address_space_memory;
     const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
     size_t row_bytes = (size_t)w * bpp;
     uint8_t *row = g_malloc(row_bytes);
@@ -6467,7 +6476,7 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
         if (src_is_gart || src_is_agp) {
             /* Source is in GART/AGP-mapped system RAM (always linear).
              * Write to VRAM destination via MC helper. */
-            AddressSpace *as = pci_get_address_space(&s->pci);
+            AddressSpace *as = &address_space_memory;
 
             /* ---- Phase A+B: Wallpaper upload verification ---- */
             static int wup_log_count = 0;
@@ -10621,7 +10630,7 @@ static bool ppc_mac_gpu_process_ring_buffer(PPCMacGPUState *s,
      * per dword, which for a big submit was thousands of address-space
      * dispatches on the CP thread. */
     uint32_t *rb_data = g_malloc(count * 4);
-    AddressSpace *as = pci_get_address_space(&s->pci);
+    AddressSpace *as = &address_space_memory;
 
     for (uint32_t i = 0; i < count;) {
         uint32_t offset_dw = (old_rptr + i) & ring_mask;

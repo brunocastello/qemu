@@ -183,9 +183,37 @@ static IOMMUTLBEntry u3_agp_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
     return ret;
 }
 
+static AddressSpace *unin_agp_pci_dma_as;   /* the U3's DART; NULL on the G4 */
+
 void u3_agp_set_dma_as(UNINHostState *s, AddressSpace *as)
 {
     s->agp_dma_down = as;
+    unin_agp_pci_dma_as = as;
+}
+
+/*
+ * Where a PCI (not AGP) transaction of the AGP card at @bus ends up in
+ * system memory: the same address on UniNorth, through the DART on the U3.
+ * The card's own address space will not do on the U3: the GART aperture,
+ * which only AGP transactions see, usually sits at bus address 0 there.
+ */
+bool uninorth_agp_pci_dma_translate(hwaddr bus, hwaddr *phys)
+{
+    IOMMUTLBEntry e;
+
+    if (!unin_agp_pci_dma_as) {
+        *phys = bus;
+        return true;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    e = address_space_get_iotlb_entry(unin_agp_pci_dma_as, bus, false,
+                                      MEMTXATTRS_UNSPECIFIED);
+    if (e.perm == IOMMU_NONE) {
+        return false;
+    }
+    *phys = e.translated_addr | (bus & e.addr_mask);
+    return true;
 }
 
 static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
