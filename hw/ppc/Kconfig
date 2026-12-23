@@ -145,6 +145,7 @@ config MAC_NEWWORLD
     select IDE_K2_SATA
     select MAC_PMU
     select KEYWEST_I2C
+    select TAS3004
     select UNIN_PCI
     select FW_CFG_PPC
     select SCREAMER
