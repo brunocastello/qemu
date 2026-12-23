@@ -48,6 +48,7 @@ blobs = [
   'openbios-sparc64',
   'openbios-ppc',
   'openbios-ppc-r300',
+  'openbios-ppc-g5',
   'openbios-ppc-rv250',
   'openbios-ppc-r100',
   'openbios-ppc-r100-retail',
