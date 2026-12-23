@@ -379,7 +379,14 @@ static void k2_i2s_dma_rw(DBDMA_io *io)
                        MEMTXATTRS_UNSPECIFIED);
     }
 
-    if (d->deadline_ns < now - K2_I2S_MAX_DEBT_NS) {
+    /*
+     * A stream starts in step with real time: only a late timer may be made
+     * up for. Catching up on idle time would put the walk ahead of the
+     * guest's clock, reading buffers the guest has yet to fill.
+     */
+    if (!d->deadline_ns) {
+        d->deadline_ns = now;
+    } else if (d->deadline_ns < now - K2_I2S_MAX_DEBT_NS) {
         d->deadline_ns = now - K2_I2S_MAX_DEBT_NS;
     }
     d->deadline_ns += (int64_t)frames * NANOSECONDS_PER_SECOND / rate;
