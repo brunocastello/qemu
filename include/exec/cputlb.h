@@ -38,6 +38,11 @@ void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);
  * new CR3 including the PCID; @preserve is the CR3 bit 63 hint.
  */
 void tlb_context_switch(CPUState *cpu, uint64_t key, bool preserve);
+/*
+ * Right after tlb_flush(), with no TLB fill in between: name the (empty)
+ * active context @key, so that the next switch can retain it.
+ */
+void tlb_context_flushed(CPUState *cpu, uint64_t key);
 bool tlb_context_jump_cache_enabled(void);
 /* Caller must have stopped all vCPUs before changing this experiment. */
 void tlb_context_jump_cache_set(bool enabled);

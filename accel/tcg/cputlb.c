@@ -523,6 +523,22 @@ void tlb_context_switch(CPUState *cpu, uint64_t key, bool preserve)
     }
 }
 
+void tlb_context_flushed(CPUState *cpu, uint64_t key)
+{
+    CPUTLBContextCache *cache;
+
+    assert_cpu_is_self(cpu);
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    cache = cpu->neg.tlb.c.contexts;
+    if (cache) {
+        tlb_context_invalidate_locked(cpu, true);
+        cache->bank[cache->active].key = key;
+        cache->bank[cache->active].valid = true;
+        cache->known = true;
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+
 static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
 {
     cpu->neg.tlb.d[mmu_idx].n_used_entries++;
