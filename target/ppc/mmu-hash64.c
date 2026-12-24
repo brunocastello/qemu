@@ -188,6 +188,20 @@ void ppc_hash64_slb_sync(PowerPCCPU *cpu)
     }
 }
 
+/*
+ * For a machine with 970s, before its CPUs run.  A retained TLB is seldom
+ * flushed, and QEMU only grows a TLB when flushing it, so the ones used with
+ * translation on start at 1024 entries, the size of the 970's.  The jump
+ * cache is tagged with the retained TLB, so that a switch keeps it too.
+ */
+void ppc_hash64_slb_sets_init(void)
+{
+    tlb_floor_set(10, 0x3);
+    if (!tlb_context_jump_cache_enabled()) {
+        tlb_context_jump_cache_set(true);
+    }
+}
+
 /* This CPU's whole QEMU TLB was just flushed: start over with one set. */
 void ppc_hash64_slb_sets_flushed(PowerPCCPU *cpu)
 {
