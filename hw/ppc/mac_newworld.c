@@ -715,6 +715,25 @@ static void ppc_core99_init(MachineState *machine)
     }
     pci_init_nic_devices(pci_bus, mc->default_nic);
 
+    if (machine_arch == ARCH_MAC99_U3) {
+        /*
+         * The HyperTransport buses hold on-board devices only.  A card given
+         * with -device and no bus would land on the HT root, whose nodes have
+         * no interrupt-map; Mac OS X then loops for ever in
+         * IODeviceTreeAlloc.  Close them, so that such a card goes to the
+         * slots of the U3's own bus (pci.0).
+         */
+        qbus_mark_full(BUS(PCI_HOST_BRIDGE(ht_dev)->bus));
+        for (i = 0; i < ARRAY_SIZE(U3_HT_HOST_BRIDGE(ht_dev)->k2); i++) {
+            qbus_mark_full(BUS(pci_bridge_get_sec_bus(
+                                   U3_HT_HOST_BRIDGE(ht_dev)->k2[i])));
+        }
+        for (i = 0; i < ARRAY_SIZE(U3_HT_HOST_BRIDGE(ht_dev)->pcix); i++) {
+            qbus_mark_full(BUS(pci_bridge_get_sec_bus(
+                                   U3_HT_HOST_BRIDGE(ht_dev)->pcix[i])));
+        }
+    }
+
     /* The NewWorld NVRAM is not located in the MacIO device */
     if (kvm_enabled() && qemu_real_host_page_size() > 4096) {
         /* We can't combine read-write and read-only in a single page, so
