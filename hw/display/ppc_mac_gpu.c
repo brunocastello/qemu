@@ -1474,6 +1474,15 @@ static void r200_set_present_pitch(PPCMacGPUState *s, uint32_t dst_pitch)
     s->display_invalid = true;
 }
 
+/*
+ * Pixels per frame buffer row in a VBE mode.  qemu_vga_hwc.ndrv rounds the
+ * virtual width up to a multiple of 64, the row length the ATI GL drivers use.
+ */
+static uint32_t ppc_mac_gpu_vbe_line_pixels(PPCMacGPUState *s, uint32_t w)
+{
+    return MAX(s->regs.vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH], w);
+}
+
 static bool ppc_mac_gpu_update_display_mode(PPCMacGPUState *s)
 {
     PPCMacGPUDisplayMode old = s->disp;
@@ -12808,7 +12817,8 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
                     uint32_t bpp = s->regs.vbe_regs[VBE_DISPI_INDEX_BPP];
                     if (w == 0) w = 800;
                     if (bpp == 0) bpp = 32;
-                    s->regs.crtc_offset = val * w * ((bpp + 7) / 8);
+                    s->regs.crtc_offset = val *
+                        ppc_mac_gpu_vbe_line_pixels(s, w) * ((bpp + 7) / 8);
                     s->display_invalid = true;
                     gpu_debug_log("VBE Y_OFFSET=%u -> crtc_offset=0x%x",
                                   val, s->regs.crtc_offset);
@@ -12837,9 +12847,10 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
                     s->regs.crtc_h_total_disp = ((w / 8 - 1) << 16) |
                                                 (w / 8 + 31);
                     s->regs.crtc_v_total_disp = ((h - 1) << 16) | (h + 27);
-                    s->regs.crtc_pitch = w / 8;
+                    uint32_t line = ppc_mac_gpu_vbe_line_pixels(s, w);
+                    s->regs.crtc_pitch = line / 8;
                     uint32_t y_off = s->regs.vbe_regs[VBE_DISPI_INDEX_Y_OFFSET];
-                    s->regs.crtc_offset = y_off * w * ((bpp + 7) / 8);
+                    s->regs.crtc_offset = y_off * line * ((bpp + 7) / 8);
                     s->display_invalid = true;
 
                     gpu_debug_log("VBE mode set: %ux%ux%u", w, h, bpp);
