@@ -6943,6 +6943,12 @@ static void ppc_cpu_realize(DeviceState *dev, Error **errp)
     PowerPCCPUClass *pcc = POWERPC_CPU_GET_CLASS(cpu);
     Error *local_err = NULL;
 
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+    if (tcg_enabled() && env->mmu_model == POWERPC_MMU_64B) {
+        ppc_hash64_slb_sets_init();
+    }
+#endif
+
     cpu_common_realize(cs, &local_err);
     if (local_err != NULL) {
         error_propagate(errp, local_err);

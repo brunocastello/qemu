@@ -43,6 +43,12 @@ void tlb_context_flushed(CPUState *cpu, uint64_t key);
 bool tlb_context_jump_cache_enabled(void);
 /* Caller must have stopped all vCPUs before changing this experiment. */
 void tlb_context_jump_cache_set(bool enabled);
+/*
+ * Never shrink the TLBs of the MMU indexes in @mask below 1 << @bits entries,
+ * unless the environment already chose a floor.  For the whole machine; call
+ * it before the vCPUs run.
+ */
+void tlb_floor_set(unsigned bits, uint32_t mask);
 #endif
 
 /**
