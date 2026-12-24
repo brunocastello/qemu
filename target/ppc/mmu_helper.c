@@ -273,7 +273,9 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
 {
 #if defined(TARGET_PPC64)
     if (mmu_is_64bit(env->mmu_model)) {
-        env->tlb_need_flush = 0;
+        /* A pending SLB change still has to reach ppc_hash64_slb_sync() */
+        env->tlb_need_flush = env->mmu_model == POWERPC_MMU_64B ?
+                              TLB_NEED_SLB_SWITCH : 0;
         tlb_flush(env_cpu(env));
     } else
 #endif /* defined(TARGET_PPC64) */
@@ -483,7 +485,8 @@ void HELPER(store_sr)(CPUPPCState *env, target_ulong srnum, target_ulong value)
         vsid |= ((value >> 27) & 0xf) << 8;
 
         /* The TLB is not tagged by VSID, drop translations of the old one */
-        if (env->slb[srnum].esid != esid || env->slb[srnum].vsid != vsid) {
+        if (env->mmu_model != POWERPC_MMU_64B && /* ppc_store_slb() does */
+            (env->slb[srnum].esid != esid || env->slb[srnum].vsid != vsid)) {
             env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
         }
         ppc_store_slb(cpu, srnum, esid, vsid);
@@ -1507,6 +1510,11 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
          */
         cpu->env.mmu_slot_used[mmu_idx >> 2] = 0;
     }
+#if defined(TARGET_PPC64)
+    if ((cpu->env.tlb_need_flush & TLB_NEED_SLB_SWITCH) && !(mmu_idx & 2)) {
+        ppc_hash64_slb_fill(cpu, eaddr);
+    }
+#endif
     if (ppc_xlate(cpu, eaddr, access_type, &raddr,
                   &page_size, &prot, mmu_idx, !probe)) {
         tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
