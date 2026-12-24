@@ -241,6 +241,9 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
     tcg_gen_ld_i32(a, e, offsetof(CPUJumpCache, array[0].gen));
     tcg_gen_ld_i32(b, jc, offsetof(CPUJumpCache, gen));
     tcg_gen_brcond_i32(TCG_COND_NE, a, b, miss);
+    tcg_gen_ld_i32(a, e, offsetof(CPUJumpCache, array[0].ctx));
+    tcg_gen_ld_i32(b, jc, offsetof(CPUJumpCache, ctx));
+    tcg_gen_brcond_i32(TCG_COND_NE, a, b, miss);
     tcg_gen_ld_i64(t, next, offsetof(TranslationBlock, cs_base));
     tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
     tcg_gen_ld_i32(a, next, offsetof(TranslationBlock, flags));
