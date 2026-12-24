@@ -24,3 +24,8 @@ extended-standard-timing entries 34-39, 44 and 45, which the device's EDID
 then offers. UTM sets them from the host screen (xres/yres): its size in
 points below the notch and smaller sizes of its shape.
 
+Row length (added for UTM): rows are a multiple of 64 pixels, as the ATI GL
+drivers lay them out, in vpRowBytes, the page size and VBE's VIRT_WIDTH; the
+card takes its pitch from the latter.
+
+CI: .github/workflows/build-ppc-r100.yml runs build.py and uploads the result.
