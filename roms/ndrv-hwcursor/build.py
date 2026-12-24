@@ -33,6 +33,17 @@ PARSE_EDID = 0x28c0
 EXT_TABLE = 0xd24        # edidExtStdVModes: {UInt32 w, h}, TOC-relative
 PANEL_ENTRIES = (34, 35, 36, 37, 38, 39, 44, 45)
 
+# Row length.  The driver takes a row as exactly the mode's width, but the ATI
+# GL drivers lay the frame buffer out in rows of a multiple of 64 pixels (1728
+# for a 1680-pixel mode).  Mac OS X then read the screen back at the wrong row
+# length wherever it uses the CPU: Photoshop's inverted cursors took their
+# background from another place, and the panic box was sheared.
+# (address, original instruction)
+ROW_PARAMS = 0x1ab4      # GetVideoParams: lwz r3,64(r1), width for vpRowBytes
+ROW_VIRT = 0x25a4        # SetMode: clrlwi r4,r30,16, width for VIRT_WIDTH
+ROW_PAGES = (0x2450, 0x2454, 0x2460)   # GetModePages: nop; lwz r30,0(r3); nop
+ROW_ALIGN = 64
+
 CUR_MAX = 64
 
 # ---------------------------------------------------------------- assembler
@@ -56,6 +67,8 @@ def mr(ra, rs): return X(rs, ra, rs, 444)
 def or_(ra, rs, rb): return X(rs, ra, rb, 444)
 def mullw(rt, ra, rb): return X(rt, ra, rb, 235)
 def slwi(ra, rs, n): return (21 << 26) | (rs << 21) | (ra << 16) | (n << 11) | (0 << 6) | ((31 - n) << 1)
+def rlwinm(ra, rs, sh, mb, me):
+    return (21 << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1)
 def andi_(ra, rs, v): return D(28, rs, ra, v)
 def srwi(ra, rs, n): return (21 << 26) | (rs << 21) | (ra << 16) | ((32 - n) << 11) | (n << 6) | (31 << 1)
 MFLR0 = 0x7c0802a6
@@ -64,6 +77,7 @@ MTCTR0 = 0x7c0903a6
 BCTRL = 0x4e800421
 BLR = 0x4e800020
 SYNC = 0x7c0004ac
+NOP = 0x60000000
 EIEIO = 0x7c0006ac
 
 class Asm:
@@ -267,6 +281,16 @@ def build(src, dst):
     a.labels['parse_edid_body'] = PARSE_EDID + 4
     a.br('b', 'parse_edid_body')
 
+    # Row length: round the width up to a multiple of ROW_ALIGN
+    a.labels['row_params_back'] = ROW_PARAMS + 4
+    a.labels['row_virt_back'] = ROW_VIRT + 4
+    a.label('row_params')
+    a(lwz(3, 64, 1), addi(3, 3, ROW_ALIGN - 1), rlwinm(3, 3, 0, 0, 25))
+    a.br('b', 'row_params_back')
+    a.label('row_virt')
+    a(addi(4, 30, ROW_ALIGN - 1), rlwinm(4, 4, 0, 16, 25))
+    a.br('b', 'row_virt_back')
+
     newcode = a.link()
     code['body'] += newcode
     while len(code['body']) % 16:
@@ -286,6 +310,15 @@ def build(src, dst):
     patch_branch(STUB_STATE, 'state')
     assert be32(code['body'], PARSE_EDID) == MFLR0, hex(PARSE_EDID)
     patch_branch(PARSE_EDID, 'panel')
+    assert be32(code['body'], ROW_PARAMS) == lwz(3, 64, 1)
+    patch_branch(ROW_PARAMS, 'row_params')
+    assert be32(code['body'], ROW_VIRT) == rlwinm(4, 30, 0, 16, 31)
+    patch_branch(ROW_VIRT, 'row_virt')
+    for at, old, new in zip(ROW_PAGES, (NOP, lwz(30, 0, 3), NOP),
+                            (lwz(30, 0, 3), addi(30, 30, ROW_ALIGN - 1),
+                             rlwinm(30, 30, 0, 0, 25))):
+        assert be32(code['body'], at) == old, hex(at)
+        struct.pack_into('>I', code['body'], at, new)
 
     # ---- reassemble loader
     NL = bytearray(56)
