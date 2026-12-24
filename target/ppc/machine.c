@@ -302,6 +302,12 @@ static int cpu_post_load(void *opaque, int version_id)
     post_load_update_msr(env);
     if (tcg_enabled()) {
         ppc_mmu_slots_reset(env); /* the QEMU TLB starts empty */
+#if defined(TARGET_PPC64)
+        if (env->mmu_model == POWERPC_MMU_64B) {
+            memset(env->slb_set, 0, sizeof(env->slb_set));
+            env->tlb_need_flush |= TLB_NEED_SLB_SWITCH;
+        }
+#endif
     }
 
     if (tcg_enabled()) {

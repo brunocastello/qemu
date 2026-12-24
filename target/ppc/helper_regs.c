@@ -28,6 +28,7 @@
 #include "cpu-models.h"
 #include "spr_common.h"
 #include "internal.h"
+#include "mmu-hash64.h"
 
 /* Swap temporary saved registers with GPRs */
 void hreg_swap_gpr_tgpr(CPUPPCState *env)
@@ -398,6 +399,12 @@ void check_tlb_flush(CPUPPCState *env, bool global)
         env->tlb_flush_npages = 0;
         tlb_flush_all_cpus_synced(cs);
         ppc_mmu_slots_reset(env);
+#if defined(TARGET_PPC64)
+        if (env->tlb_need_flush & TLB_NEED_SLB_SWITCH) {
+            env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+            ppc_hash64_slb_sync(env_archcpu(env));
+        }
+#endif
         return;
     }
 
@@ -408,6 +415,12 @@ void check_tlb_flush(CPUPPCState *env, bool global)
         env->tlb_flush_npages = 0;
         tlb_flush(cs);
         ppc_mmu_slots_reset(env);
+#if defined(TARGET_PPC64)
+        if (env->mmu_model == POWERPC_MMU_64B) {
+            env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+            ppc_hash64_slb_sets_flushed(env_archcpu(env));
+        }
+#endif
         return;
     }
 
@@ -434,6 +447,13 @@ void check_tlb_flush(CPUPPCState *env, bool global)
         env->tlb_need_flush &= ~TLB_NEED_SR_SWITCH;
         ppc_mmu_slot_sync(env);
     }
+
+#if defined(TARGET_PPC64)
+    if (env->tlb_need_flush & TLB_NEED_SLB_SWITCH) {
+        env->tlb_need_flush &= ~TLB_NEED_SLB_SWITCH;
+        ppc_hash64_slb_sync(env_archcpu(env));
+    }
+#endif
 }
 #endif /* !CONFIG_USER_ONLY */
 

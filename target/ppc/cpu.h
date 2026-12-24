@@ -1364,6 +1364,7 @@ struct CPUArchState {
 #define TLB_NEED_GLOBAL_FLUSH  0x2
 #define TLB_NEED_PAGE_FLUSH    0x4
 #define TLB_NEED_SR_SWITCH     0x8 /* segment registers changed */
+#define TLB_NEED_SLB_SWITCH    0x10 /* SLB changed (970) */
 /*
  * Pages named by tlbie since the last flush.  A 32-bit hash MMU guest
  * (Mac OS X) invalidates single pages constantly; turning each of those
@@ -1383,6 +1384,24 @@ struct CPUArchState {
     uint64_t mmu_slot_used[PPC_MMU_SLOTS];
     uint64_t mmu_slot_clock;
     int mmu_slot; /* the current set's slot */
+#if defined(TARGET_PPC64)
+/*
+ * The SLB contents that have their own QEMU TLB on a 970 (see
+ * ppc_hash64_slb_sync), each with its last use; key 0 means unused.
+ */
+#define PPC_SLB_SETS 8
+#define PPC_SLB_SET_ENTRIES 64
+    struct {
+        uint64_t key;
+        uint64_t used;
+        int n;
+        struct {
+            uint64_t esid, vsid;
+        } e[PPC_SLB_SET_ENTRIES];
+    } slb_set[PPC_SLB_SETS];
+    uint64_t slb_set_clock;
+    int slb_set_active;
+#endif
 #endif
 
     /* Other registers */
