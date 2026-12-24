@@ -91,6 +91,15 @@ void tlb_context_jump_cache_set(bool enabled)
     }
 }
 
+void tlb_floor_set(unsigned bits, uint32_t mask)
+{
+    assert(bits >= CPU_TLB_DYN_MIN_BITS && bits <= 14);
+    if (!getenv("PVG_TCG_TLB_FLOOR_BITS")) {
+        pvg_tlb_floor_bits = bits;
+        pvg_tlb_floor_mask = mask;
+    }
+}
+
 static void __attribute__((constructor)) pvg_init_tlb_floor(void)
 {
 #if defined(__aarch64__)
