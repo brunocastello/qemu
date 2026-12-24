@@ -873,6 +873,58 @@ static void ppc_core99_init(MachineState *machine)
 }
 
 /*
+ * Names of the G5's nodes in OpenBIOS, where they differ from what the buses
+ * would give, e.g. for the disk on SATA port A:
+ * /ht@0/pci@7/k2-sata-root@c/k2-sata@0/disk@0
+ */
+static char *core99_u3_fw_dev_path(DeviceState *dev)
+{
+    Object *obj = OBJECT(dev);
+    Object *parent = obj->parent;
+
+    if (object_dynamic_cast(obj, TYPE_U3_HT_HOST_BRIDGE)) {
+        return g_strdup("ht@0");
+    }
+
+    if (object_dynamic_cast(obj, TYPE_U3_HT_PCI_BRIDGE)) {
+        return g_strdup_printf("pci@%x", PCI_SLOT(PCI_DEVICE(dev)->devfn));
+    }
+
+    if (object_dynamic_cast(obj, TYPE_K2_SATA)) {
+        return g_strdup_printf("k2-sata-root@%x",
+                               PCI_SLOT(PCI_DEVICE(dev)->devfn));
+    }
+
+    if (object_dynamic_cast(obj, TYPE_K2_UATA)) {
+        return g_strdup_printf("ata-6@%x", PCI_SLOT(PCI_DEVICE(dev)->devfn));
+    }
+
+    /* The ATA-100's drives hang off a sysbus device inside the PCI one */
+    if (object_dynamic_cast(obj, TYPE_MACIO_IDE) && parent &&
+        object_dynamic_cast(parent, TYPE_K2_UATA)) {
+        g_autofree char *path = qdev_get_fw_dev_path(DEVICE(parent));
+
+        return g_strdup(path + 1);      /* the caller adds the first '/' */
+    }
+
+    if (object_dynamic_cast(obj, "ide-hd") ||
+        object_dynamic_cast(obj, "ide-cd")) {
+        const char *name = object_dynamic_cast(obj, "ide-cd") ? "cdrom"
+                                                              : "disk";
+        IDEBus *bus = IDE_BUS(dev->parent_bus);
+        uint32_t unit = object_property_get_uint(obj, "unit", &error_abort);
+
+        if (object_dynamic_cast(OBJECT(dev->parent_bus->parent),
+                                TYPE_K2_SATA)) {
+            return g_strdup_printf("k2-sata@%x/%s@0", bus->bus_id, name);
+        }
+        return g_strdup_printf("%s@%x", name, unit);
+    }
+
+    return NULL;
+}
+
+/*
  * Implementation of an interface to adjust firmware path
  * for the bootindex property handling.
  */
@@ -881,6 +933,14 @@ static char *core99_fw_dev_path(FWPathProvider *p, BusState *bus,
 {
     PCIDevice *pci;
     MACIOIDEState *macio_ide;
+
+    if (PPC_INPUT(&POWERPC_CPU(first_cpu)->env) == PPC_FLAGS_INPUT_970) {
+        char *path = core99_u3_fw_dev_path(dev);
+
+        if (path) {
+            return path;
+        }
+    }
 
     if (!strcmp(object_get_typename(OBJECT(dev)), "macio-newworld")) {
         pci = PCI_DEVICE(dev);
