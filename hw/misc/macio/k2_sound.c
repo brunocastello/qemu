@@ -314,7 +314,9 @@ static void k2_i2s_tap_out(K2SoundState *s, DBDMA_io *io, int rate)
     hwaddr addr = io->addr;
     int remaining = io->len;
 
-    if (!s->voice || s->voice_rate != rate || s->voice_frame_bytes != fb) {
+    /* Without a backend, retry only when a stream starts: opening is slow */
+    if (s->voice_rate != rate || s->voice_frame_bytes != fb ||
+        (!s->voice && !s->dir[0].deadline_ns)) {
         struct audsettings as = {
             .freq = rate,
             .nchannels = 2,
@@ -390,10 +392,10 @@ static void k2_i2s_dma_rw(DBDMA_io *io)
         d->deadline_ns = now - K2_I2S_MAX_DEBT_NS;
     }
     d->deadline_ns += (int64_t)frames * NANOSECONDS_PER_SECOND / rate;
-    if (d->deadline_ns <= now) {
-        io->dma_end(io);
-        return;
-    }
+    /*
+     * Always from the timer, late or not: dma_end() runs the next descriptor,
+     * so completing here would recurse for as long as the walk is late.
+     */
     d->pending = io;
     timer_mod(d->timer, d->deadline_ns);
 }
