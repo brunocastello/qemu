@@ -1696,8 +1696,14 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
         tu->mask_below = f == ATI_FMT_ARGB1555 ? 0.5f :
                          f == ATI_FMT_ARGB4444 ? 0.5f / 15 : 0.5f / 255;
     }
-    swp = swap_code((fmt >> 26) & 3) ^ swap_code(offs & 3) ^
-          aperture_swap(s, bpp * 8);
+    swp = swap_code((fmt >> 26) & 3) ^ swap_code(offs & 3);
+    /*
+     * 4:2:2 video is a string of bytes, not of 16-bit elements: Mac OS 9's
+     * QuickTime writes U Y V Y for YVYU422, already in the chip's order.
+     */
+    if (f != ATI_FMT_VYUY422 && f != ATI_FMT_YVYU422) {
+        swp ^= aperture_swap(s, bpp * 8);
+    }
     tu->img.mc = offs & ~31u;
     tu->img.fmt = f;
     tu->img.swap = swp;
