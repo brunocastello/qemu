@@ -4307,6 +4307,27 @@ static inline uint32_t gmc_dst_bpp(uint32_t gmc)
 }
 
 /*
+ * RBBM_GUICNTL.HOST_DATA_SWAP (0x172C, bits 1:0): the byte swap the card
+ * applies to each HOST_DATA dword.  mc_vram_write32 stores raw bytes and VRAM
+ * holds a card dword as its big-endian bytes (aperture 0's 32-bit swap), so
+ * the dword to store is the swapped one, reversed: with a 32-bit swap, as it
+ * came.  Leopard's driver sets 2 for GL's byte arrays (glyphs, the Aqua
+ * pieces and the padlock of System Preferences) and 0 for Quartz's ARGB
+ * words (PowerFox's window); the 2D swaps 0x15D4 and 0x15D0 keep whatever
+ * the last copy left there and play no part.
+ *
+ * 16 bpp keeps the order it had: no such upload has been seen on the R300 to
+ * check the rule against.  Older cards keep the raw store.
+ */
+static uint32_t r300_host_dword(PPCMacGPUState *s, uint32_t val, uint32_t bpp)
+{
+    if (!s->r300 || bpp == 2) {
+        return val;
+    }
+    return bswap32(r300_swap_mode(val, s->r300_shadow[0x172C / 4]));
+}
+
+/*
  * Host data at fewer than 32 bpp: each dword carries 4/bpp pixels in memory
  * byte order (the same bytes the 32bpp path stores whole), and every row
  * starts on a fresh dword.  Returns false once the rectangle is complete.
@@ -4317,11 +4338,11 @@ static bool host_data_put_narrow(PPCMacGPUState *s, uint8_t *vram, uint32_t val,
                                  uint32_t *cx, uint32_t *cy)
 {
     /*
-     * 8-bit on the R300: the card takes the dword byte-reversed from how
-     * it arrives here (the 32bpp path stores it host-endian, which is
-     * VRAM's aperture-0 view), so its first pixel is the top byte, and
-     * the card's byte c sits at c ^ 3 in VRAM.
+     * 8-bit on the R300: val holds the card's dword byte-reversed (see
+     * r300_host_dword), so its first pixel is the top byte, and the card's
+     * byte c sits at c ^ 3 in VRAM.
      */
+    val = r300_host_dword(s, val, bpp);
     bool lanes = s->r300 && bpp == 1;
     for (int i = 0; i < 4; i += bpp) {
         if (*cy >= h) {
@@ -4458,7 +4479,7 @@ static void ppc_mac_gpu_host_data_write(PPCMacGPUState *s, uint32_t val)
         }
     }
 
-    mc_vram_write32(s, vram, linear_addr, val);
+    mc_vram_write32(s, vram, linear_addr, r300_host_dword(s, val, bpp));
 
     /* Advance cursor: left-to-right, then next row */
     s->host_data_cur_x++;
@@ -5785,6 +5806,17 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
             dst_offset, dst_pitch, dst_x, dst_y, blit_w, blit_h);
 
     /* Source type 3 = HOST data */
+=======
+    if (src_type == 3 && unlikely(r300_ww_in(dst_offset + (uint64_t)dst_y * dst_pitch,
+                                             (uint64_t)blit_h * dst_pitch))) {
+        qemu_log("r300 writewatch: host data blit -> dst=0x%x/%u (%u,%u) %ux%u gmc=%08x "
+                 "dp_datatype=%08x dp_cntl=%08x surface_cntl=%08x src_swap=%u "
+                 "dst_swap=%u cp_rb_cntl=%08x 172c=%08x\n", dst_offset, dst_pitch,
+                 dst_x, dst_y, blit_w, blit_h, gmc, s->regs.dp_datatype,
+                 s->regs.dp_cntl, s->regs.surface_cntl, s->r300_src_swap,
+                 s->r300_shadow[0x15D0 / 4] & 3, s->regs.cp_rb_cntl,
+                 s->r300_shadow[0x172C / 4]);
+    }
     if (src_type == 3) {
         s->host_data_offset = dst_offset;
         s->host_data_pitch = dst_pitch;
@@ -9326,7 +9358,8 @@ static void ppc_mac_gpu_process_pm4(PPCMacGPUState *s,
                         uint64_t d_linear = (uint64_t)dst_offset +
                             (uint64_t)(dst_y + cy) * dst_pitch +
                             (uint64_t)(dst_x + cx) * bpp;
-                        mc_vram_write32(s, vram, d_linear, d[4 + dw]);
+                        mc_vram_write32(s, vram, d_linear,
+                                        r300_host_dword(s, d[4 + dw], bpp));
                         pix_idx++;
                     }
 
@@ -11233,7 +11266,8 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
          * that isn't handled by a specific case above gets returned from
          * shadow storage.  This lets ATIRadeon9700.kext read back any
          * R300 register it has written. */
-        if (addr < 0x5000 && is_r300_register((uint32_t)addr)) {
+        if (addr < 0x5000 && (is_r300_register((uint32_t)addr) ||
+                              (s->r300 && addr == 0x172C))) {   /* RBBM_GUICNTL */
             val = s->r300_shadow[(uint32_t)addr / 4];
             break;
         }
@@ -12381,7 +12415,8 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
         if (addr == 0x15D4) {
             s->r300_src_swap = val & 3;         /* see below */
         }
-        if (addr < 0x5000 && is_r300_register((uint32_t)addr)) {
+        if (addr < 0x5000 && (is_r300_register((uint32_t)addr) ||
+                              (s->r300 && addr == 0x172C))) {   /* RBBM_GUICNTL */
             s->r300_shadow[(uint32_t)addr / 4] = val;
             break;
         }
@@ -12412,7 +12447,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
 
         /* VAP/TCL and RBBM registers below 0x1C00 — store for readback.
          * 0x15C0 = VAP_OUTPUT_VTX_FMT_0, 0x15CC = VAP_VTX_STATE_CNTL,
-         * 0x1700 = RBBM_GUICNTL, 0x1704 = SE_TCL_TEX_PROC_CTL_0 */
+         * 0x1700 = (unnamed), 0x1704 = SE_TCL_TEX_PROC_CTL_0 */
         if (addr == 0x15C0 || addr == 0x15CC ||
             addr == 0x1700 || addr == 0x1704) {
             break;
