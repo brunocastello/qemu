@@ -24,6 +24,8 @@
 
 #include "qemu/osdep.h"
 #include <CoreAudio/CoreAudio.h>
+#include <AudioToolbox/AudioConverter.h>
+#include <math.h>
 #include <pthread.h>            /* pthread_X */
 
 #include "qemu/main-loop.h"
@@ -43,6 +45,11 @@ typedef struct coreaudioVoiceOut {
     AudioDeviceIOProcID ioprocid;
     bool enabled;
     bool primed;
+    /* only for a device that does not take the voice's format */
+    AudioConverterRef converter;
+    AudioStreamBasicDescription deviceFormat;
+    UInt32 ringFrames;          /* voice frames per device buffer */
+    float *convBuf;             /* ringFrames frames */
 } coreaudioVoiceOut;
 
 static const AudioObjectPropertyAddress voice_addr = {
@@ -130,6 +137,24 @@ static OSStatus coreaudio_set_streamformat(AudioDeviceID id,
                                       0,
                                       NULL,
                                       size,
+                                      d);
+}
+
+static OSStatus coreaudio_get_streamformat(AudioDeviceID id,
+                                           AudioStreamBasicDescription *d)
+{
+    UInt32 size = sizeof(*d);
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamFormat,
+        kAudioDevicePropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+
+    return AudioObjectGetPropertyData(id,
+                                      &addr,
+                                      0,
+                                      NULL,
+                                      &size,
                                       d);
 }
 
@@ -294,6 +319,117 @@ COREAUDIO_WRAPPER_FUNC(write, size_t, (HWVoiceOut *hw, void *buf, size_t size),
                        (hw, buf, size))
 #undef COREAUDIO_WRAPPER_FUNC
 
+/* Move len bytes from the ring to out. Called with buf_mutex held. */
+static void coreaudio_ring_read(HWVoiceOut *hw, void *out, size_t len)
+{
+    while (len) {
+        size_t write_len, start;
+
+        start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
+        assert(start < hw->size_emul);
+
+        write_len = MIN(MIN(hw->pending_emul, len),
+                        hw->size_emul - start);
+
+        memcpy(out, hw->buf_emul + start, write_len);
+        hw->pending_emul -= write_len;
+        len -= write_len;
+        out += write_len;
+    }
+}
+
+/* The converter asks for voice frames. Called with buf_mutex held. */
+static OSStatus coreaudio_convert_input(
+    AudioConverterRef converter,
+    UInt32 *packets,
+    AudioBufferList *data,
+    AudioStreamPacketDescription **descs,
+    void *opaque)
+{
+    coreaudioVoiceOut *core = opaque;
+    HWVoiceOut *hw = &core->hw;
+    UInt32 frames = MIN(MIN(*packets, core->ringFrames),
+                        hw->pending_emul / hw->info.bytes_per_frame);
+    int channels = hw->info.nchannels;
+
+    if (!frames) {
+        /* An error rather than no data, which would end the stream */
+        *packets = 0;
+        return kAudioHardwareUnspecifiedError;
+    }
+    coreaudio_ring_read(hw, core->convBuf, frames * hw->info.bytes_per_frame);
+    if (core->deviceFormat.mChannelsPerFrame == 1 && channels > 1) {
+        for (UInt32 i = 0; i < frames; i++) {
+            float sum = 0;
+
+            for (int c = 0; c < channels; c++) {
+                sum += core->convBuf[i * channels + c];
+            }
+            core->convBuf[i] = sum / channels;
+        }
+        channels = 1;
+    }
+    data->mBuffers[0].mNumberChannels = channels;
+    data->mBuffers[0].mData = core->convBuf;
+    data->mBuffers[0].mDataByteSize = frames * channels * sizeof(float);
+    *packets = frames;
+    return kAudioHardwareNoError;
+}
+
+static void coreaudio_free_converter(coreaudioVoiceOut *core)
+{
+    if (core->converter) {
+        AudioConverterDispose(core->converter);
+        core->converter = NULL;
+    }
+    g_free(core->convBuf);
+    core->convBuf = NULL;
+}
+
+/*
+ * The device refused the voice's format, as a Bluetooth headset with a
+ * microphone in use does: play in the format it has.
+ */
+static OSStatus coreaudio_init_converter(coreaudioVoiceOut *core,
+                                         AudioDeviceID id,
+                                         const AudioStreamBasicDescription *d,
+                                         UInt32 device_frames)
+{
+    AudioStreamBasicDescription in = *d;
+    AudioStreamBasicDescription *dev = &core->deviceFormat;
+    UInt32 prime = kConverterPrimeMethod_None;
+    OSStatus status;
+
+    status = coreaudio_get_streamformat(id, dev);
+    if (status != kAudioHardwareNoError) {
+        return status;
+    }
+    if (dev->mFormatID != kAudioFormatLinearPCM || !dev->mSampleRate ||
+        !dev->mBytesPerFrame) {
+        return kAudioDeviceUnsupportedFormatError;
+    }
+
+    in.mFormatFlags |= kAudioFormatFlagIsPacked;
+    if (dev->mChannelsPerFrame == 1) {
+        in.mChannelsPerFrame = 1;
+        in.mBytesPerFrame = in.mBytesPerPacket = sizeof(float);
+    }
+    status = AudioConverterNew(&in, dev, &core->converter);
+    if (status != kAudioHardwareNoError) {
+        core->converter = NULL;
+        return status;
+    }
+    AudioConverterSetProperty(core->converter, kAudioConverterPrimeMethod,
+                              sizeof(prime), &prime);
+
+    core->ringFrames = ceil(device_frames * d->mSampleRate / dev->mSampleRate);
+    core->convBuf = g_malloc(core->ringFrames * core->hw.info.bytes_per_frame);
+    dolog("Converting %.0f Hz to the device's %.0f Hz, %u channel(s)\n",
+          d->mSampleRate, dev->mSampleRate,
+          (unsigned)dev->mChannelsPerFrame);
+    return kAudioHardwareNoError;
+}
+
 /*
  * callback to feed audiooutput buffer. called without BQL.
  * allowed to lock "buf_mutex", but disallowed to have any other locks.
@@ -311,7 +447,6 @@ static OSStatus audioDeviceIOProc(
     void *out = outOutputData->mBuffers[0].mData;
     HWVoiceOut *hw = hwptr;
     coreaudioVoiceOut *core = (coreaudioVoiceOut *) hwptr;
-    size_t len;
 
     if (coreaudio_buf_lock (core, "audioDeviceIOProc")) {
         inInputTime = 0;
@@ -323,7 +458,7 @@ static OSStatus audioDeviceIOProc(
         return 0;
     }
 
-    frameCount = core->audioDevicePropertyBufferFrameSize;
+    frameCount = core->ringFrames;
     pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
 
     /*
@@ -347,20 +482,19 @@ static OSStatus audioDeviceIOProc(
         return 0;
     }
 
-    len = frameCount * hw->info.bytes_per_frame;
-    while (len) {
-        size_t write_len, start;
+    if (core->converter) {
+        AudioBufferList list = {
+            .mNumberBuffers = 1,
+            .mBuffers[0] = outOutputData->mBuffers[0],
+        };
+        UInt32 frames = list.mBuffers[0].mDataByteSize /
+                        core->deviceFormat.mBytesPerFrame;
 
-        start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
-        assert(start < hw->size_emul);
-
-        write_len = MIN(MIN(hw->pending_emul, len),
-                        hw->size_emul - start);
-
-        memcpy(out, hw->buf_emul + start, write_len);
-        hw->pending_emul -= write_len;
-        len -= write_len;
-        out += write_len;
+        AudioConverterFillComplexBuffer(core->converter,
+                                        coreaudio_convert_input, core,
+                                        &frames, &list, NULL);
+    } else {
+        coreaudio_ring_read(hw, out, frameCount * hw->info.bytes_per_frame);
     }
 
     coreaudio_buf_unlock (core, "audioDeviceIOProc");
@@ -444,9 +578,16 @@ static OSStatus init_out_device(coreaudioVoiceOut *core)
     }
 
     /* set Samplerate */
+    coreaudio_free_converter(core);
+    core->ringFrames = audioDevicePropertyBufferFrameSize;
     status = coreaudio_set_streamformat(deviceID, &streamBasicDescription);
     if (status == kAudioHardwareBadObjectError) {
         return 0;
+    }
+    if (status != kAudioHardwareNoError) {
+        status = coreaudio_init_converter(core, deviceID,
+                                          &streamBasicDescription,
+                                          audioDevicePropertyBufferFrameSize);
     }
     if (status != kAudioHardwareNoError) {
         coreaudio_playback_logerr (status,
@@ -480,7 +621,7 @@ static OSStatus init_out_device(coreaudioVoiceOut *core)
 
     core->outputDeviceID = deviceID;
     core->audioDevicePropertyBufferFrameSize = audioDevicePropertyBufferFrameSize;
-    core->hw.samples = core->bufferCount * core->audioDevicePropertyBufferFrameSize;
+    core->hw.samples = core->bufferCount * core->ringFrames;
     audio_generic_initialize_buffer_out(&core->hw);
     core->ioprocid = ioprocid;
 
@@ -515,6 +656,12 @@ static void fini_out_device(coreaudioVoiceOut *core)
         coreaudio_logerr(status, "Could not remove IOProc\n");
     }
     core->outputDeviceID = kAudioDeviceUnknown;
+
+    /* the IOProc uses the converter with buf_mutex held */
+    if (!coreaudio_buf_lock(core, "fini_out_device")) {
+        coreaudio_free_converter(core);
+        coreaudio_buf_unlock(core, "fini_out_device");
+    }
 }
 
 static void update_device_playback_state(coreaudioVoiceOut *core)
@@ -614,6 +761,7 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as,
     }
 
     if (init_out_device(core)) {
+        coreaudio_free_converter(core);
         status = AudioObjectRemovePropertyListener(kAudioObjectSystemObject,
                                                    &voice_addr,
                                                    handle_voice_change,
