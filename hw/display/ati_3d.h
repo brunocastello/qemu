@@ -133,6 +133,10 @@ void ati_glr_target_upload_take(ATIRenderer *r, const ATIImage *img,
 /* fill [x, x+w) x [y, y+h) of a target with one pixel (px: guest bytes) */
 void ati_glr_fill(ATIRenderer *r, const ATIImage *img, int x, int y, int w,
                   int h, const uint8_t px[4]);
+/* copy [sx, sx+w) x [sy, sy+h) of target src to (dx, dy) of target dst
+ * (same format; dst is created if GL has none) */
+void ati_glr_copy(ATIRenderer *r, const ATIImage *src, int sx, int sy,
+                  const ATIImage *dst, int dx, int dy, int w, int h);
 void ati_glr_depth_clear(ATIRenderer *r, const ATIImage *color,
                          uint32_t depth_mc, float z, int stencil,
                          int x, int y, int w, int h);
@@ -156,7 +160,9 @@ typedef struct ATIReadJob {
 bool ati_glr_waiting(ATIRenderer *r);
 /* content hash of guest bytes (render-target change detection) */
 uint64_t ati_vram_hash(const uint8_t *p, size_t len);
-ATIReadJob *ati_glr_target_read_async(ATIRenderer *r, const ATIImage *img);
+/* init: pitch * h bytes the row bytes past img->w keep (NULL: zero) */
+ATIReadJob *ati_glr_target_read_async(ATIRenderer *r, const ATIImage *img,
+                                      const uint8_t *init);
 bool ati_glr_read_done(ATIReadJob *j);
 void ati_glr_read_wait(ATIRenderer *r, ATIReadJob *j);
 void ati_glr_read_free(ATIReadJob *j);

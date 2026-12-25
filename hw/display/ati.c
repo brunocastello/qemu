@@ -870,6 +870,28 @@ static uint64_t ati_mm_read_reg(void *opaque, hwaddr addr, unsigned int size)
         }
         val = 64; /* free CMDFIFO entries */
         break;
+    case WAIT_UNTIL:
+        /*
+         * RetroBoot: Mac OS 9's ATI driver (ARMQSSynchronize) polls
+         * RBBM_STATUS and WAIT_UNTIL up to 100 times, 1 ms apart, and with
+         * the engine idle it stops early only when WAIT_UNTIL bits 16 and 17
+         * (2D and 3D idle-clean) read back set.  Its 3D code writes those
+         * bits through the CP on some paths only; RAVE (UT's default
+         * renderer) never does, so with the stored value every sync waited
+         * the full 100 ms and UT ran at a seventh of a real G4's frame rate,
+         * the vCPU napping half the time.  Here the engine is idle and its
+         * caches clean once the 3D output is in memory, as for RBBM_STATUS.
+         * The bit meaning comes from the driver's code; no R100 datasheet
+         * describes the read.
+         */
+        if (ati_is_radeon(s)) {
+            val = s->regfile[WAIT_UNTIL / 4];
+            if (s->wait_until_idle) {
+                ati_3d_sync(s, ATI_SYNC_STATUS);
+                val |= WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN;
+            }
+        }
+        break;
     case CRTC_H_TOTAL_DISP:
         val = s->regs.crtc_h_total_disp;
         break;
@@ -2164,6 +2186,11 @@ static void ati_vga_exit(PCIDevice *dev)
 static const Property ati_vga_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", ATIVGAState, vga.vram_size_mb, 16),
     DEFINE_PROP_STRING("model", ATIVGAState, model),
+    DEFINE_PROP_BOOL("x-wait-until-idle", ATIVGAState, wait_until_idle, true),
+    DEFINE_PROP_BOOL("x-2d-sync-range", ATIVGAState, sync2d_range, true),
+    DEFINE_PROP_BOOL("x-track-retire", ATIVGAState, track_retire, true),
+    DEFINE_PROP_BOOL("x-gl-present", ATIVGAState, gl_present, true),
+    DEFINE_PROP_BOOL("x-lazy-readback", ATIVGAState, lazy_readback, true),
     DEFINE_PROP_UINT16("x-device-id", ATIVGAState, dev_id,
                        PCI_DEVICE_ID_ATI_RAGE128_PF),
     DEFINE_PROP_BOOL("guest_hwcursor", ATIVGAState, cursor_guest_mode, false),

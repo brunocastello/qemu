@@ -55,7 +55,7 @@ typedef struct GLRTexture {
 } GLRTexture;
 
 enum { CMD_DRAW, CMD_TEX, CMD_UPLOAD, CMD_READ, CMD_CLEARZ, CMD_FINISH, CMD_READ_ASYNC,
-       CMD_FILL, CMD_TEX_RESET };
+       CMD_FILL, CMD_TEX_RESET, CMD_COPY };
 
 typedef struct GLRCmd {
     int kind;
@@ -78,6 +78,8 @@ typedef struct GLRCmd {
     ATIReadJob *job;
     uint64_t hash;              /* CMD_READ: ati_vram_hash of the result */
     uint8_t px[4];              /* CMD_FILL: the pixel, guest bytes */
+    ATIImage src;               /* CMD_COPY: source target, and its corner */
+    int sx, sy;
 } GLRCmd;
 
 struct ATIRenderer {
@@ -828,6 +830,38 @@ static void glr_fill(ATIRenderer *r, GLRCmd *c)
     gl->Clear(GL_COLOR_BUFFER_BIT);
 }
 
+/*
+ * RetroBoot: a 2D copy between two targets of one format (ati_3d_present):
+ * a blit between their RGBA8 textures, pixel for pixel, so reading the
+ * destination back encodes exactly the bytes a readback of the source would
+ * have given the 2D engine to copy.  Blits obey the scissor (set to the
+ * destination rectangle here; draws set their own, as for fills).
+ */
+static void glr_copy(ATIRenderer *r, GLRCmd *c)
+{
+    ATIGL *gl = &r->gl;
+    GLRTarget *src = glr_target(r, &c->src, false);
+    GLRTarget *dst;
+
+    if (!src) {
+        return;                         /* nothing drawn there: no target */
+    }
+    dst = glr_target(r, &c->img, true);
+    src = glr_target(r, &c->src, false);   /* dst may have evicted it */
+    if (!src || src == dst) {
+        return;
+    }
+    gl->BindFramebuffer(GL_READ_FRAMEBUFFER, src->fbo);
+    gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst->fbo);
+    gl->Enable(GL_SCISSOR_TEST);
+    gl->Scissor(c->x, c->y, c->w, c->h);
+    gl->ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl->BlitFramebuffer(c->sx, c->sy, c->sx + c->w, c->sy + c->h,
+                        c->x, c->y, c->x + c->w, c->y + c->h,
+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    r->bound = NULL;
+}
+
 static void glr_clearz(ATIRenderer *r, GLRCmd *c)
 {
     ATIGL *gl = &r->gl;
@@ -1122,6 +1156,9 @@ static void *glr_thread(void *opaque)
         case CMD_TEX_RESET:
             glr_tex_reset(r);
             break;
+        case CMD_COPY:
+            glr_copy(r, c);
+            break;
         case CMD_FINISH:
             r->gl.Finish();
             break;
@@ -1299,6 +1336,23 @@ void ati_glr_fill(ATIRenderer *r, const ATIImage *img, int x, int y, int w,
     glr_push(r, c);
 }
 
+void ati_glr_copy(ATIRenderer *r, const ATIImage *src, int sx, int sy,
+                  const ATIImage *dst, int dx, int dy, int w, int h)
+{
+    GLRCmd *c = g_new0(GLRCmd, 1);
+
+    c->kind = CMD_COPY;
+    c->src = *src;
+    c->sx = sx;
+    c->sy = sy;
+    c->img = *dst;
+    c->x = dx;
+    c->y = dy;
+    c->w = w;
+    c->h = h;
+    glr_push(r, c);
+}
+
 void ati_glr_depth_clear(ATIRenderer *r, const ATIImage *color,
                          uint32_t depth_mc, float z, int stencil,
                          int x, int y, int w, int h)
@@ -1331,14 +1385,16 @@ uint64_t ati_glr_target_read(ATIRenderer *r, const ATIImage *img, uint8_t *out)
  * job->done; the caller copies it into VRAM later (one frame of latency, no
  * wait for the host GPU or llvmpipe at the vblank).
  */
-ATIReadJob *ati_glr_target_read_async(ATIRenderer *r, const ATIImage *img)
+ATIReadJob *ati_glr_target_read_async(ATIRenderer *r, const ATIImage *img,
+                                      const uint8_t *init)
 {
     ATIReadJob *j = g_new0(ATIReadJob, 1);
     GLRCmd *c = g_new0(GLRCmd, 1);
 
     j->img = *img;
     j->len = (size_t)img->pitch * img->h;
-    j->buf = g_malloc0(j->len);
+    /* RetroBoot: bytes past w in each row are init's (else zero) */
+    j->buf = init ? g_memdup2(init, j->len) : g_malloc0(j->len);
     c->kind = CMD_READ_ASYNC;
     c->img = *img;
     c->data = j->buf;
