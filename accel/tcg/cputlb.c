@@ -518,7 +518,7 @@ void tlb_context_flushed(CPUState *cpu, uint64_t key)
 {
     CPUTLBContextCache *cache;
 
-    assert_cpu_is_self(cpu);
+    assert_cpu_is_self_or_stopped(cpu);
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     cache = cpu->neg.tlb.c.contexts;
     if (cache) {
