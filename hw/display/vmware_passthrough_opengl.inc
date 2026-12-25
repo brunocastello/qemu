@@ -58,7 +58,7 @@
 #define VIM_GL_CHUNK (256 * 1024)
 #include <sys/uio.h>
 #include "qemu/main-loop.h"
-#include "exec/address-spaces.h"
+#include "system/address-spaces.h"
 #include "vmware_passthrough_opengl_notify.inc"
 #ifdef __APPLE__
 struct VIMMainRAMExport {

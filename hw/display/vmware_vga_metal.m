@@ -1,6 +1,6 @@
 /*
  * vmware-svga: wrap a PassthroughOpenGL display IOSurface as an MTLTexture
- * for dpy_gl_scanout_texture (ScanoutTextureNative METAL). Same descriptor
+ * for qemu_console_gl_scanout_texture (ScanoutTextureNative METAL). Same descriptor
  * as VirtualIntelMac's VIMMetalView -presentSurface:.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
