@@ -911,9 +911,13 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 
         CPU_FOREACH(cpu) {
             CPUJumpCache *jc = cpu->tb_jmp_cache;
+            CPUJumpCacheAlt *alt = qatomic_read(&jc->alt);
 
             if (qatomic_read(&jc->array[h].tb) == tb) {
                 qatomic_set(&jc->array[h].tb, NULL);
+            }
+            if (alt && qatomic_read(&alt->array[h].tb) == tb) {
+                qatomic_set(&alt->array[h].tb, NULL);
             }
         }
     }
@@ -1233,15 +1237,21 @@ static void tb_invalidate_phys_page_fast__locked(struct page_collection *pages,
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
  */
-void tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
+bool tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
                                    unsigned size,
                                    uintptr_t retaddr)
 {
-    struct page_collection *pages;
+    PageDesc *p = page_find(ram_addr >> TARGET_PAGE_BITS);
 
-    pages = page_collection_lock(ram_addr, ram_addr + size - 1);
-    tb_invalidate_phys_page_fast__locked(pages, ram_addr, size, retaddr);
-    page_collection_unlock(pages);
+    if (p) {
+        struct page_collection *pages;
+
+        pages = page_collection_lock(ram_addr, ram_addr + size - 1);
+        tb_invalidate_phys_page_fast__locked(pages, ram_addr, size, retaddr);
+        page_collection_unlock(pages);
+    }
+    /* True when the page has no translated code at all (hybrid engine). */
+    return !p;
 }
 
 #endif /* CONFIG_USER_ONLY */
