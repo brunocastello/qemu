@@ -120,6 +120,10 @@ enum {
 /* r300_us_to_glsl flags */
 #define R300_GLSL_VRAM_SSBO     (1u << 0)   /* raw units read VRAM from a storage
                                                buffer, not a uint texture view */
+/* The byte-order model (on unless $R300_ENDIAN_MODEL=0, see r300_endian_model
+ * in r300_draw.c); set by the device, not by a renderer. */
+#define R300_GLSL_ENDIAN_MODEL  (1u << 3)
+#define R300_GLSL_CB_VRAM(k)    (1u << (4 + (k)))   /* colour buffer k is in VRAM */
 #define R300_GLSL_GPU_VS        (1u << 1)   /* the renderer runs vertex programs
                                                (r300_draw.h vs_glsl) */
 

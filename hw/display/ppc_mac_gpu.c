@@ -24,6 +24,7 @@
 #include "qemu/osdep.h"
 #include "r300/r300_state.h"
 #include "r300/r300_draw.h"
+#include "r300/r300_aperture.h"
 #include "ui/poweremu-harmony.h"
 #include <math.h>
 #include <sched.h>
@@ -49,9 +50,14 @@
 #include "hw/display/ppc_mac_gpu_vp.h"
 #include "trace.h"
 
-/* Device writes to VRAM: dirty for the display. */
-#define ppc_vram_dirty_e0(s, off, len) \
-        memory_region_set_dirty(&(s)->vram, (off), (len))
+/* Device writes to VRAM: dirty for the display, and the end of any
+ * card-order colour buffer record they overlap (see r300_e0_note). */
+static void r300_e0_forget(uint64_t base, uint64_t len);
+#define ppc_vram_dirty_e0(s, off, len) do {                     \
+        uint64_t off_ = (off), len_ = (len);                    \
+        memory_region_set_dirty(&(s)->vram, off_, len_);        \
+        r300_e0_forget(off_, len_);                             \
+    } while (0)
 
 /* UniNorth AGP bridge GART base — defined in hw/pci-host/uninorth.c */
 hwaddr uninorth_get_agp_gart_base(void);
@@ -2629,6 +2635,7 @@ static void r200_scratch_write(PPCMacGPUState *s, int idx, uint32_t val)
 static uint8_t *r200_agp_page(PPCMacGPUState *s, uint32_t gpu_addr);
 static uint32_t g_r300_arm_rt;      /* debug: drag-frame capture target */
 static void r300_surfwatch_update(PPCMacGPUState *s);
+static void r300_ap0s_update(PPCMacGPUState *s);
 static void r300_surface_changed(PPCMacGPUState *s);
 static void r300_zconv(PPCMacGPUState *s, bool to_card);
 
@@ -2834,11 +2841,13 @@ static void r300_cmask_clear(PPCMacGPUState *s)
         rows = (s->vram_size - off) / bpr;
     }
     r200_vram_access(s, off, off + bpr * rows, true, 8);
+    /* The byte-order model stores COLORENDIAN 0 colour buffers in VRAM as
+     * the CPU sees them, as the shader does (r300_endian_model). */
+    if (endian == 0 && r300_endian_model()) {
+        endian = bpp == 4 ? 2 : 1;
+    }
     if (bpp == 4) {
-        /* 32-bit buffers hold the CPU's view for COLOR_ENDIAN 0 and 2 alike
-         * (see rt_swap32 in r300_draw.c). */
-        r200_pattern_fill(vram + off, bpr * rows,
-                          r300_swap_mode(v, endian == 0 ? 2 : endian), 4);
+        r200_pattern_fill(vram + off, bpr * rows, r300_swap_mode(v, endian), 4);
     } else {
         r200_pattern_fill(vram + off, bpr * rows,
                           endian == 1 || endian == 2 ? bswap16(v) : v, 2);
@@ -3111,11 +3120,12 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
         static float degamma[256];
         static uint8_t regamma[4096];
         bool gamma = ctl & 2, alpha_avg = ctl & 4;
-        /* The byte alpha lands in: the ARGB dword in COLOR_ENDIAN order
-         * (0 as 2, see rt_swap32), stored little-endian (as
-         * 3D_CLEAR_CMASK writes it). */
+        /* The byte alpha lands in: the ARGB dword in COLOR_ENDIAN order,
+         * stored little-endian (as 3D_CLEAR_CMASK writes it). */
         uint32_t e = (r300_reg(s->r3, 0x4E38) >> 19) & 3;
-        uint32_t amask = r300_swap_mode(0xFF000000u, e == 0 ? 2 : e);
+        /* COLORENDIAN 0 is stored as 2 under the byte-order model. */
+        uint32_t amask = r300_swap_mode(0xFF000000u,
+                                        e == 0 && r300_endian_model() ? 2 : e);
         int ab = ctz32(amask) / 8;
 
         if (gamma && degamma[255] == 0.0f) {
@@ -3158,6 +3168,114 @@ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
                  "%u samples%s\n", pkt->rt_gpu_addr, spitch, dst, dpitch, ix0,
                  iy0, w, h, ns, avg && (ctl & 2) ? ", gamma 2.2" : "");
     }
+}
+
+/*
+ * Colour buffers written with COLOR_ENDIAN 0 hold the card's own byte
+ * order, while RGBA8 texture decode assumes the CPU's (reversed for no
+ * TXO swap, see r300_draw.c).  Leopard's Dock renders its stack and
+ * icon-flash layers that way (tiled, COLOR_ENDIAN 0, sampled back with
+ * an R=X swizzle): read with the CPU's order, alpha landed in red and
+ * the fades flashed red/pink.  Remember the VRAM ranges last rendered
+ * like that and decode RGBA8 textures that start at one of them the
+ * other way round.
+ *
+ * A record ends when anything else writes over its range: a CPU-order
+ * render or a device write (ppc_vram_dirty_e0), or the guest CPU, which
+ * the VGA dirty log shows (cleared for the range when the record is
+ * made).  Without that, System Preferences' Aqua controls, uploaded by
+ * the CPU where a Core Image layer had been, came out pink and faded.
+ * Only textures at a record's base count: the Dock samples its layers
+ * from there, and "anywhere inside" caught unrelated textures.
+ */
+/* Every card-order (COLOR_ENDIAN 0) colour buffer is kept: evicting one makes
+ * its surface sample with the wrong byte order (Aqua blue turns pink), which a
+ * fixed 64-entry table did with many windows open.  Freed slots are reused. */
+static struct R300E0Range { uint32_t base, size; } *r300_e0;
+static int r300_e0_n, r300_e0_cap;
+#define R300_E0_RANGES r300_e0_n
+
+static void r300_e0_forget(uint64_t base, uint64_t len)
+{
+    for (int i = 0; i < R300_E0_RANGES; i++) {
+        if (r300_e0[i].size && base < (uint64_t)r300_e0[i].base + r300_e0[i].size &&
+            r300_e0[i].base < base + len) {
+            r300_e0[i].size = 0;
+        }
+    }
+}
+
+/* A colour buffer about to be written: COLOR_ENDIAN 0 (e0) or not. */
+static void r300_e0_note(uint32_t base, uint32_t size, bool e0)
+{
+    r300_e0_forget(base, size);
+    if (e0) {
+        int slot = -1;
+        for (int i = 0; i < R300_E0_RANGES && slot < 0; i++) {
+            if (!r300_e0[i].size) {
+                slot = i;
+            }
+        }
+        if (slot < 0) {
+            if (r300_e0_n == r300_e0_cap) {
+                r300_e0_cap = r300_e0_cap ? r300_e0_cap * 2 : 64;
+                r300_e0 = g_renew(struct R300E0Range, r300_e0, r300_e0_cap);
+            }
+            slot = r300_e0_n++;
+        }
+        r300_e0[slot].base = base;
+        r300_e0[slot].size = size;
+    }
+}
+
+/* After the draw marked its colour buffer dirty: start watching the
+ * record's range for CPU writes (off-screen only; the scanout keeps its
+ * own dirty bits). */
+static bool r300_e0_on_screen(PPCMacGPUState *s, uint32_t base, uint32_t size)
+{
+    uint64_t fb0 = s->disp.offset;
+    uint64_t fb1 = fb0 + (uint64_t)s->disp.stride * s->disp.height;
+
+    return base < fb1 && fb0 < (uint64_t)base + size;
+}
+
+static void r300_e0_arm(PPCMacGPUState *s, uint32_t base, uint32_t size)
+{
+    if (r300_e0_on_screen(s, base, size)) {
+        return;
+    }
+    for (int i = 0; i < R300_E0_RANGES; i++) {
+        if (r300_e0[i].size && r300_e0[i].base == base) {
+            memory_region_reset_dirty(&s->vram, base, size, DIRTY_MEMORY_VGA);
+            return;
+        }
+    }
+}
+
+static bool r300_e0_has(PPCMacGPUState *s, uint32_t addr)
+{
+    for (int i = 0; i < R300_E0_RANGES; i++) {
+        if (r300_e0[i].size && addr == r300_e0[i].base) {
+            uint32_t len = r300_e0[i].size;
+            /* Watched ranges only (see r300_e0_arm); reading the log
+             * clears it, which nothing else uses off-screen. */
+            if (s->renderer && !s->renderer->set_dirty_source &&
+                !r300_e0_on_screen(s, addr, len)) {
+                DirtyBitmapSnapshot *snap =
+                    memory_region_snapshot_and_clear_dirty(&s->vram, addr, len,
+                                                           DIRTY_MEMORY_VGA);
+                bool written = memory_region_snapshot_get_dirty(&s->vram, snap,
+                                                                addr, len);
+                g_free(snap);
+                if (written) {
+                    r300_e0[i].size = 0;    /* written since: CPU data now */
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
@@ -3245,6 +3363,17 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         }
     }
     s->r3->glsl_flags = s->renderer ? s->renderer->r300_glsl_flags : 0;
+    if (r300_endian_model()) {
+        /* The byte-order model's VRAM colour store (r300_endian_model)
+         * needs to know which colour buffers are VRAM (RB3D_COLOROFFSETn). */
+        s->r3->glsl_flags |= R300_GLSL_ENDIAN_MODEL;
+        for (unsigned k = 0; k < 4; k++) {
+            uint32_t a = r300_reg(s->r3, 0x4E28 + 4 * k) & ~0x1Fu;
+            if (r300_to_vram(s, &a, 1)) {
+                s->r3->glsl_flags |= R300_GLSL_CB_VRAM(k);
+            }
+        }
+    }
     {
         /* R300_CPU_VS=1: run every vertex program on the interpreter */
         static int cpu_vs = -1;
@@ -3323,6 +3452,14 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             break;
         }
     }
+    /* Only layers written red first (US_OUT_FMT_0 C0_SEL = R, as the Dock
+     * and Core Image do): System Preferences also renders COLOR_ENDIAN 0
+     * layers with C0 = B, and those read right as they are.  Off under the
+     * byte-order model, which stores those layers as the CPU sees them. */
+    r300_e0_note(pkt.rt_gpu_addr, pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns,
+                 !r300_endian_model() &&
+                 pkt.rt_bpp == 4 && pkt.uniforms.rt_endian == 0 &&
+                 ((r300_reg(s->r3, 0x46A4) >> 8) & 3) == 1);
     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
         R300TexDesc *td = &pkt.tex[t];
         uint64_t tlen = td->size_bytes;     /* the whole mip chain */
@@ -3331,6 +3468,16 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
         }
         uint32_t ga = td->gpu_addr;
         if (r300_to_vram(s, &td->gpu_addr, tlen)) {
+            /* Only as the guest samples its own card-order layers: red
+             * from X (RGBA order).  CPU uploads read as ARGB (red from Z)
+             * that land where a layer was stay as they are, whatever
+             * write path we failed to see. */
+            if (!r300_endian_model() &&
+                td->kind == R300_TEXK_RGBA8 && !(td->endian & 1) &&
+                pkt.uniforms.tex_swz[t][0] == 0 &&
+                r300_e0_has(s, td->gpu_addr)) {
+                pkt.uniforms.tex_info[t][1] ^= 1;
+            }
             continue;
         }
         /* AGP/GART texture: copy the texels out of guest memory (freed
@@ -3360,6 +3507,22 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             said = true;
             qemu_log("ppc-mac-gpu r300: texture in AGP/GART memory at %08x "
                      "(%ux%u), read through the GART\n", ga, td->width, td->height);
+        }
+    }
+    if (s->r3->glsl_flags & R300_GLSL_ENDIAN_MODEL) {
+        /* The byte-order model's texture reads (r300_endian_model): GART
+         * holds the card's bytes, VRAM the CPU's view of them. */
+        for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
+            R300TexDesc *td = &pkt.tex[t];
+            if (!td->bound) {
+                continue;
+            }
+            if (td->kind == R300_TEXK_CONVERT16) {
+                td->le16 = td->host_data ? td->endian == 0 : td->endian == 1;
+            } else if (td->kind == R300_TEXK_RGBA8 && td->host_data &&
+                       (td->endian == 0 || td->endian == 2)) {
+                pkt.uniforms.tex_info[t][1] = td->endian == 2;
+            }
         }
     }
     r300_note_formats(s, &pkt);
@@ -3593,6 +3756,10 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
                                             (uint64_t)pkt.cb[k].pitch * pkt.cb[k].bpp *
                                             pkt.rt_height);
                 }
+            }
+            if (!s->renderer->set_dirty_source && pkt.rt_bpp == 4 &&
+                pkt.uniforms.rt_endian == 0) {
+                r300_e0_arm(s, pkt.rt_gpu_addr, (uint32_t)len);
             }
             r200_rate.draws++;
             r200_perf.draws++;
@@ -10200,6 +10367,21 @@ static uint32_t ppc_mac_gpu_hwc_read(PPCMacGPUState *s, uint32_t reg)
     return 0;
 }
 
+/* $R300_SURFLOG: each SURFACEn register read and write, as the device
+ * sees it (what the driver does with surfaces around a readback). */
+static void r300_surf_log(hwaddr addr, uint64_t val, bool wr)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("R300_SURFLOG") != NULL;
+    }
+    if (on) {
+        qemu_log("r300 surface: %s 0x%04x %s 0x%08x\n", wr ? "write" : "read",
+                 (unsigned)addr, wr ? "=" : "->", (uint32_t)val);
+    }
+}
+
 static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
                                        unsigned int size)
 {
@@ -10941,6 +11123,18 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
 
     default:
         /*
+         * SURFACEn bounds and info as written (SURFACE_CNTL, 0x0B00, is
+         * above).  Apple's driver saves a surface, maps one of its own for
+         * a CPU readback and writes the saved one back: read as zero, it
+         * put back no surface at all.  (poweremu-qemu 14c780b884)
+         */
+        if (s->r300 && addr > 0x0B00 && addr < 0x0B80) {
+            val = s->r300_surf[(addr - 0x0B00) / 4] >> (8 * (addr & 3));
+            r300_surf_log(addr, val, false);
+            break;
+        }
+
+        /*
          * 3D engine register range (0x1C00-0x3FFF) — return shadow values.
          * This allows the kext to read back any 3D register it has written.
          */
@@ -11330,13 +11524,16 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
     }
     if (s->r300 && addr >= 0x0B00 && addr < 0x0B80) {
         s->r300_surf[(addr - 0x0B00) / 4] = val;   /* SURFACEn bounds/info */
+        r300_surf_log(addr, val, true);
         if (addr == 0x0B0C) {
             r300_surface_changed(s);
             r300_surfwatch_update(s);
         }
+        r300_ap0s_update(s);
     }
     if (s->r300 && addr == 0x0AB0) {
         s->r300_aic_pt_base = val & ~0xFFFu;    /* PCI GART table base */
+        s->r300_shadow[0x0AB0 / 4] = val;       /* kept for a load */
         r200_agp_tc_flush();
     }
     if (unlikely(s->r3_dump && s->r3->draws && s->r3_trace_lines < 40000)) {
@@ -11413,6 +11610,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
     /* Surface */
     case R200_SURFACE_CNTL:
         s->regs.surface_cntl = val;
+        r300_ap0s_update(s);
         break;
 
     /*
@@ -12398,17 +12596,6 @@ static unsigned r300_ap_swap(PPCMacGPUState *s, uint32_t off, int ap)
     return (s->regs.surface_cntl >> (20 + 2 * ap)) & 3;
 }
 
-static void r300_permute(uint8_t b[4], unsigned mode)
-{
-    uint8_t t;
-    switch (mode & 3) {
-    case 1: t = b[0]; b[0] = b[1]; b[1] = t; t = b[2]; b[2] = b[3]; b[3] = t; break;
-    case 2: t = b[0]; b[0] = b[3]; b[3] = t; t = b[1]; b[1] = b[2]; b[2] = t; break;
-    case 3: t = b[0]; b[0] = b[2]; b[2] = t; t = b[1]; b[1] = b[3]; b[3] = t; break;
-    default: break;
-    }
-}
-
 static void r300_ap1_note(PPCMacGPUState *s, hwaddr off, bool wr, unsigned m)
 {
     static int n;
@@ -12652,6 +12839,264 @@ static void r300_surfwatch_update(PPCMacGPUState *s)
     }
 }
 
+/*
+ * From poweremu-qemu (Teufelhunden-0311, gpu-work f7ec477dde, 436772ebf8,
+ * 25d75ab03b).
+ *
+ * The byte-order model's aperture 0 (r300_endian_model; nothing here runs
+ * without it).  VRAM holds what aperture 0 shows with the 32-bit swap, so
+ * aperture 0 is mapped straight onto it -- except inside a surface
+ * (SURFACEn bounds) whose aperture 0 swap is 0: there each access is
+ * converted as aperture 1's are, through r300_ap_load/r300_ap_store.  A
+ * view, never a rewrite: VRAM keeps one representation whatever surfaces
+ * are mapped.  Apple's driver reads a 32-bit texture back (glGetTexImage
+ * after glCopyTexImage2D) through such a surface.
+ * Swap 0 only, an experiment's limit rather than a rule: the conversion
+ * assumes 32-bit data (r300_aperture.h), and the model stores 16-bit
+ * elements big-endian each, which is what a swap-1 view of the card's
+ * 16-bit data shows -- so a swap-1 surface reads them right mapped
+ * straight, and converted gives neighbours exchanged (texprobe stage 5:
+ * the driver reads a 1555 texture back through swap-1 surfaces).  32-bit
+ * data under swap 1 or 3, or 16-bit data under swap 0, would read wrong;
+ * neither has been seen.  One backing for every element size would end
+ * this limit.
+ * Also left straight, and logged: a surface overlapping another, one
+ * overlapping the multisampled depth buffer r300_zconv rewrites for its own
+ * readback, one not four-byte aligned, and a NONSURF_AP0_SWP other than 2
+ * (outside surfaces).  An access looks its surface up again after the card
+ * has caught up (r300_ap_read_at), and is counted to the one it went
+ * through; each converted surface's counts are logged when it goes.
+ * The surfaces are saved with the machine and these views built again from
+ * them after a load (ppc_mac_gpu_post_load).  The model itself is not:
+ * VRAM is kept in its representation, so a machine saved with it and
+ * loaded without it, or the other way round, is not supported.
+ */
+static void r300_ap0s_note(const char *what, int n, uint32_t lo, uint32_t hi,
+                           unsigned mode)
+{
+    static int logged;
+    if (logged++ < 32) {
+        qemu_log("ppc-mac-gpu r300: aperture 0 surface %d 0x%x-0x%x swap %u: %s\n",
+                 n, lo, hi, mode, what);
+    }
+}
+
+static void r300_ap0s_first(struct R300Ap0Surf *a, uint64_t off, unsigned size,
+                            bool wr)
+{
+    static int logged;
+    if (!a->reads && !a->writes && logged++ < 64) {
+        qemu_log("ppc-mac-gpu r300: aperture 0 surface 0x%x-0x%x swap %u: first %s, "
+                 "%u bytes at 0x%" PRIx64 "\n", a->lo, a->hi, a->mode,
+                 wr ? "write" : "read", size, off);
+    }
+}
+
+/* The surface converting aperture 0 at VRAM offset off now, if any. */
+static struct R300Ap0Surf *r300_ap0s_at(PPCMacGPUState *s, uint64_t off)
+{
+    for (int n = 0; n < 8; n++) {
+        struct R300Ap0Surf *a = &s->r300_ap0s[n];
+        if (a->on && off >= a->lo && off <= a->hi) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
+static unsigned r300_ap0s_mode_at(void *ctx, uint64_t off)
+{
+    struct R300Ap0Surf *a = r300_ap0s_at(ctx, off);
+    return a ? a->mode : 2;                 /* outside a surface: straight */
+}
+
+/* Ring and deferred drawing done first: a readback sees what came before
+ * it, and earlier commands see the old bytes under a write.  Surface
+ * writes among them can change the mapping (r300_ap_read_at). */
+static void r300_ap0s_catch_up(void *ctx)
+{
+    ppc_mac_gpu_cp_sync(ctx, 0xFFFFFFFF);
+    r200_flush_at(ctx, R200_WHY_TAG(R200_WHY_DISPLAY));
+}
+
+static R300ApMap r300_ap0s_map(PPCMacGPUState *s)
+{
+    return (R300ApMap) {
+        .vram = memory_region_get_ram_ptr(&s->vram),
+        .catch_up = r300_ap0s_catch_up,
+        .mode_at = r300_ap0s_mode_at,
+        .ctx = s,
+    };
+}
+
+/* Counted to the surface the access went through, which after the
+ * catch-up need not be the one it came in by. */
+static void r300_ap0s_count(PPCMacGPUState *s, uint64_t off, unsigned size,
+                            bool wr)
+{
+    struct R300Ap0Surf *a = r300_ap0s_at(s, off);
+
+    if (!a) {
+        a = r300_ap0s_at(s, off + size - 1);
+    }
+    if (!a) {
+        static int logged;
+        if (logged++ < 16) {
+            qemu_log("ppc-mac-gpu r300: aperture 0 %s at 0x%" PRIx64 " left straight: "
+                     "its surface changed while the card caught up\n",
+                     wr ? "write" : "read", off);
+        }
+        return;
+    }
+    r300_ap0s_first(a, off, size, wr);
+    if (wr) {
+        a->writes++;
+    } else {
+        a->reads++;
+    }
+}
+
+static uint64_t r300_ap0s_read(void *opaque, hwaddr addr, unsigned size)
+{
+    struct R300Ap0Surf *a = opaque;
+    PPCMacGPUState *s = a->s;
+    uint64_t off = a->lo + addr;        /* taken while a is where it came in */
+    R300ApMap m = r300_ap0s_map(s);
+    uint64_t v;
+
+    if (off + size > (uint64_t)a->hi + 1) {
+        return 0;
+    }
+    v = r300_ap_read_at(&m, off, size);
+    r300_ap0s_count(s, off, size, false);
+    return v;
+}
+
+static void r300_ap0s_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    struct R300Ap0Surf *a = opaque;
+    PPCMacGPUState *s = a->s;
+    uint64_t off = a->lo + addr;
+    R300ApMap m = r300_ap0s_map(s);
+
+    if (off + size > (uint64_t)a->hi + 1) {
+        return;
+    }
+    r300_ap_write_at(&m, off, size, val);
+    r300_ap0s_count(s, off, size, true);
+    ppc_vram_dirty_e0(s, off & ~3ull, ((off + size + 3) & ~3ull) - (off & ~3ull));
+}
+
+static const MemoryRegionOps r300_ap0s_ops = {
+    .read = r300_ap0s_read,
+    .write = r300_ap0s_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
+};
+
+/* The VRAM r300_zconv rewrites while its surface is mapped, hi inclusive. */
+static bool r300_zconv_span(PPCMacGPUState *s, uint64_t *lo, uint64_t *hi)
+{
+    uint64_t card = (uint64_t)s->r3_zconv_pitch * 4 * s->r3_zconv_rows *
+                    s->r3_zconv_ns;
+
+    if (!s->r3_zconv) {
+        return false;
+    }
+    *lo = s->r3_zconv_off;
+    *hi = MIN(*lo + MAX(card, 1) - 1, s->vram_size - 1);
+    return true;
+}
+
+static void r300_ap0s_update(PPCMacGPUState *s)
+{
+    static int off = -1;
+
+    if (off < 0) {
+        const char *e = getenv("R300_AP0_SURFACES");   /* 0: the model without this */
+        off = e && e[0] == '0';
+    }
+    if (!s->r300 || !r300_endian_model() || off) {
+        return;
+    }
+    if (!s->r300_ap0s_made) {
+        for (int n = 0; n < 8; n++) {
+            struct R300Ap0Surf *a = &s->r300_ap0s[n];
+            a->s = s;
+            memory_region_init_io(&a->mr, OBJECT(s), &r300_ap0s_ops, a,
+                                  "ppc-mac-gpu-ap0-surface", 4);
+            memory_region_set_enabled(&a->mr, false);
+            memory_region_add_subregion_overlap(&s->vram_bar, 0, &a->mr, 20);
+        }
+        s->r300_ap0s_made = true;
+    }
+    if (s->regs.surface_cntl && ((s->regs.surface_cntl >> 20) & 3) != 2) {
+        r300_ap0s_note("NONSURF_AP0_SWP is not 2: outside surfaces not converted",
+                       -1, 0, 0, (s->regs.surface_cntl >> 20) & 3);
+    }
+    memory_region_transaction_begin();
+    for (int n = 0; n < 8; n++) {
+        struct R300Ap0Surf *a = &s->r300_ap0s[n];
+        uint32_t lo = s->r300_surf[1 + 4 * n], hi = s->r300_surf[2 + 4 * n];
+        unsigned mode = (s->r300_surf[3 + 4 * n] >> 20) & 3;
+        bool want = (lo || hi) && mode != 2;
+        const char *no = NULL;
+        uint64_t zlo, zhi;
+
+        if (want && hi < lo) {
+            want = false;                   /* being set: bounds one at a time */
+        }
+        if (want && mode != 0) {
+            no = "left straight: only swap 0 is converted";
+        }
+        /* within aperture 0 (r300_aper), where the CPU can reach it */
+        if (want && (hi >= s->r300_aper || (lo & 3) || (hi & 3) != 3)) {
+            no = "not converted: bounds outside VRAM or not aligned";
+        }
+        for (int k = 0; want && !no && k < 8; k++) {
+            uint32_t l2 = s->r300_surf[1 + 4 * k], h2 = s->r300_surf[2 + 4 * k];
+            if (k != n && (l2 || h2) && l2 <= hi && h2 >= lo) {
+                no = "not converted: overlaps another surface";
+            }
+        }
+        if (want && !no && r300_zconv_span(s, &zlo, &zhi) && lo <= zhi && hi >= zlo) {
+            no = "not converted: overlaps the depth buffer's multisample readback";
+        }
+        want = want && !no;
+        if (a->on && (!want || a->lo != lo || a->hi != hi || a->mode != mode)) {
+            static int logged;
+            memory_region_set_enabled(&a->mr, false);
+            a->on = false;
+            if ((a->reads || a->writes) && logged++ < 64) {
+                qemu_log("ppc-mac-gpu r300: aperture 0 surface %d 0x%x-0x%x swap %u: "
+                         "%u reads, %u writes converted\n", n, a->lo, a->hi, a->mode,
+                         a->reads, a->writes);
+            }
+            a->reads = a->writes = 0;
+        }
+        if (want && !a->on) {
+            a->lo = lo;
+            a->hi = hi;
+            a->mode = mode;
+            memory_region_set_size(&a->mr, (uint64_t)hi - lo + 1);
+            memory_region_set_address(&a->mr, lo);
+            memory_region_set_enabled(&a->mr, true);
+            a->on = true;
+            r300_ap0s_note("converted (byte-order model)", n, lo, hi, mode);
+        } else if (no && (no != a->no || a->lo != lo || a->hi != hi || a->mode != mode)) {
+            a->lo = lo;                     /* noted once per setting */
+            a->hi = hi;
+            a->mode = mode;
+            r300_ap0s_note(no, n, lo, hi, mode);
+        }
+        a->no = no;
+    }
+    memory_region_transaction_commit();
+}
+
+
 static const MemoryRegionOps r300_ap1_ops = {
     .read = r300_ap1_read,
     .write = r300_ap1_write,
@@ -12684,6 +13129,9 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
 
     cp.epoch++;                 /* a CP thread mid-ring drops what it has */
     memset(&s->regs, 0, sizeof(s->regs));
+    memset(s->r300_surf, 0, sizeof(s->r300_surf));     /* no surfaces after a reset */
+    s->r3_zconv = false;                /* nor a depth buffer converted for one */
+    r300_ap0s_update(s);
     s->hwc_w = s->hwc_h = s->hwc_idx = 0;
     s->hwc_hot_x = s->hwc_hot_y = 0;
     s->regs.regs_3d[R200_3D_IDX(0x3230)] = 0xFFFFFFFFu;  /* DEPTHCLEARVALUE */
@@ -13482,6 +13930,20 @@ static int ppc_mac_gpu_post_load(void *opaque, int version_id)
     s->surface_stride = 0;
     ppc_vram_dirty_e0(s, 0, s->vram_size);
     /*
+     * The PCI GART table's base, kept in r300_shadow.  Left at zero, the
+     * GART's lookups fall back to AIC_PT_BASE, which this driver leaves at
+     * zero, and read their page table from the bottom of memory.  Pages
+     * translated before the load mean nothing after it.
+     * (poweremu-qemu 7fd59edd1d)
+     */
+    if (s->r300) {
+        s->r300_aic_pt_base = s->r300_shadow[0x0AB0 / 4] & ~0xFFFu;
+    }
+    r200_agp_tc_flush();
+    /* The aperture's views over the restored surfaces. */
+    r300_ap0s_update(s);
+    r300_surfwatch_update(s);
+    /*
      * The pointer has to be handed to the window again.  Its picture and
      * position are restored above, but they reached the window in the first
      * place as one-off announcements when the guest uploaded them, and a
@@ -13498,11 +13960,66 @@ static int ppc_mac_gpu_post_load(void *opaque, int version_id)
     return 0;
 }
 
+/*
+ * A state without the surfaces below had none mapped, so none of this
+ * machine's may outlive the load.  Only forgotten, not undone: VRAM is
+ * about to be replaced by the saved one.  (poweremu-qemu 25d75ab03b)
+ */
+static int ppc_mac_gpu_pre_load(void *opaque)
+{
+    PPCMacGPUState *s = opaque;
+
+    memset(s->r300_surf, 0, sizeof(s->r300_surf));
+    s->r3_zconv = false;
+    return 0;
+}
+
+/*
+ * The surfaces (SURFACEn, kept outside the register block) and the depth
+ * buffer r300_zconv has rewritten for one of them.  The driver maps a
+ * surface for each CPU readback and writes back the one it found there
+ * afterwards, so a machine saved in between has to come back with both:
+ * VRAM is saved in the layout it had, and r300_zconv converts the depth
+ * back only when the surface it converted it for goes.  Sent only when
+ * there is something to send, so a machine saved with none still loads
+ * into a build without this.
+ */
+static bool ppc_mac_gpu_surfaces_needed(void *opaque)
+{
+    PPCMacGPUState *s = opaque;
+
+    /* [0] is SURFACE_CNTL, also in the register block: not a surface */
+    for (int i = 1; i < ARRAY_SIZE(s->r300_surf); i++) {
+        if (s->r300_surf[i]) {
+            return true;
+        }
+    }
+    return s->r3_zconv;
+}
+
+static const VMStateDescription vmstate_ppc_mac_gpu_surfaces = {
+    .name = "ppc-mac-gpu/surfaces",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ppc_mac_gpu_surfaces_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r300_surf, PPCMacGPUState, 32),
+        VMSTATE_BOOL(r3_zconv, PPCMacGPUState),
+        VMSTATE_BOOL(r3_zconv_rows_ns, PPCMacGPUState),
+        VMSTATE_UINT32(r3_zconv_off, PPCMacGPUState),
+        VMSTATE_UINT32(r3_zconv_pitch, PPCMacGPUState),
+        VMSTATE_UINT32(r3_zconv_rows, PPCMacGPUState),
+        VMSTATE_UINT32(r3_zconv_ns, PPCMacGPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_ppc_mac_gpu = {
     .name = "ppc-mac-gpu",
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_save = ppc_mac_gpu_pre_save,
+    .pre_load = ppc_mac_gpu_pre_load,
     .post_load = ppc_mac_gpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(pci, PPCMacGPUState),
@@ -13555,6 +14072,10 @@ static const VMStateDescription vmstate_ppc_mac_gpu = {
         VMSTATE_BUFFER_UNSAFE(r300_shadow, PPCMacGPUState, 1,
                               sizeof(((PPCMacGPUState *)0)->r300_shadow)),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ppc_mac_gpu_surfaces,
+        NULL
     }
 };
 
