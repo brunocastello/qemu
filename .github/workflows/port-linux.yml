@@ -1,0 +1,33 @@
+name: Compile check on Linux arm64
+# Fast compile check of the 11.2 port and the accuracy test of the inline FP
+# and AltiVec code; the macOS builds are the ones that ship.
+on:
+  workflow_dispatch:
+  push:
+    branches: [port-11.2]
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build pkg-config libglib2.0-dev libpixman-1-dev libslirp-dev libspice-server-dev libspice-protocol-dev python3-venv flex bison clang lld llvm
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q distlib tomli setuptools wheel
+      - name: Configure and build
+        run: |
+          mkdir build && cd build
+          ../configure --python=/tmp/venv/bin/python3 --target-list=ppc-softmmu,ppc64-softmmu,x86_64-softmmu,i386-softmmu,aarch64-softmmu \
+            --disable-docs --disable-sdl --disable-gtk --disable-werror -Doptimization=2 --enable-spice --disable-dbus-display --disable-opengl || { tail -80 meson-logs/meson-log.txt; exit 1; }
+          ninja -k 0
+      - name: Accuracy of the inline FP and AltiVec code
+        run: |
+          rc=0
+          for q in build/qemu-system-ppc build/qemu-system-ppc64; do
+            for m in "" --vmxdiff --fpdiff; do
+              echo "== $q $m"; python3 -I tests/ppc-vmx/run.py $m "$PWD/$q" || rc=1
+            done
+          done
+          exit $rc
