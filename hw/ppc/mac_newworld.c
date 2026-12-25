@@ -50,6 +50,7 @@
 #include "qemu/datadir.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
 #include "qapi/visitor.h"
 #include "exec/target_page.h"
 #include "hw/ppc/ppc.h"
@@ -647,8 +648,9 @@ static void core99_machine_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "Mac99 based PowerMac";
 
-    object_class_property_add(oc, "cpu-mhz", "uint32", core99_get_cpu_mhz,
-                              core99_set_cpu_mhz, NULL, NULL);
+    object_class_property_add(oc, "cpu-mhz", "uint32", &uint32_type_info,
+                              core99_get_cpu_mhz, core99_set_cpu_mhz,
+                              NULL, NULL);
     object_class_property_set_description(oc, "cpu-mhz",
         "CPU speed in MHz reported to the guest (100-4000, default 900); "
         "only the reported value changes, not the emulation speed");
