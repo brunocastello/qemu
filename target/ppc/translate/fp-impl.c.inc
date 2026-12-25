@@ -132,7 +132,7 @@ static void native_vmx_init(void)
     native_fcvt_on = !strict && tcg_can_emit_fcvt() &&
                      native_env("PPC_NATIVE_FPCVT", true);
     if (native_fcvt_on) {
-        tcg_set_fcvt_ref(helper_todouble, helper_tosingle);
+        tcg_set_fcvt_ref(HELPER(todouble), HELPER(tosingle));
     }
     native_vmxint_on = native_env("PPC_NATIVE_VMXMEM", true);
 }
@@ -145,7 +145,7 @@ static bool native_fp(DisasContext *ctx)
      */
     return native_fp_on() && ctx->fp_fast
            && ctx->n_nfp < ARRAY_SIZE(ctx->nfp)
-           && !ctx->singlestep_enabled && !ctx->pmu_insn_cnt
+           && !ctx->singlestep_flags && !ctx->pmu_insn_cnt
            && !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT);
 }
 
@@ -340,8 +340,7 @@ static void native_fcmpu(DisasContext *ctx, int crf, int ra, int rb)
     tcg_gen_or_tl(cpu_fpscr, cpu_fpscr, tl);
     /* as after gen_reset_fpstatus and an ordered comparison */
     tcg_gen_movi_i32(r32, 0);
-    tcg_gen_st16_i32(r32, tcg_env,
-                     offsetof(CPUPPCState, fp_status.float_exception_flags));
+    tcg_gen_st16_i32(r32, tcg_env, offsetof(CPUPPCState, fp_status));
 }
 
 /* A NativeFPSlow op for frsp */
@@ -409,8 +408,7 @@ static void native_frsp(DisasContext *ctx, int frt, int frb)
     tcg_gen_setcond_i64(TCG_COND_NE, t, res, x);
     tcg_gen_extrl_i64_i32(r32, t);
     tcg_gen_shli_i32(r32, r32, 4);      /* float_flag_inexact */
-    tcg_gen_st16_i32(r32, tcg_env,
-                     offsetof(CPUPPCState, fp_status.float_exception_flags));
+    tcg_gen_st16_i32(r32, tcg_env, offsetof(CPUPPCState, fp_status));
     tcg_gen_neg_i64(t, t);
     tcg_gen_andi_i64(t, t, FP_XX | FP_FX | FP_FI);
     tcg_gen_trunc_i64_tl(tl, t);
