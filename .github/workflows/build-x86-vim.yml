@@ -49,7 +49,7 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=12.0
           ../configure --python=/tmp/venv/bin/python3 ${{ inputs.all_targets && '--disable-user' || '--target-list=x86_64-softmmu,ppc-softmmu' }} \
             --disable-docs --disable-sdl --disable-werror -Doptimization=2 --enable-spice --disable-dbus-display --disable-opengl \
-            -Dhvdbt_engine="$GITHUB_WORKSPACE/vim/Source/HybridHypervisor"
+            --enable-pvg -Dhvdbt_engine="$GITHUB_WORKSPACE/vim/Source/HybridHypervisor"
           if [ "${{ inputs.all_targets }}" = true ]; then ninja -k 0; else ninja -k 0 qemu-system-x86_64 qemu-system-ppc qemu-img; fi
       - name: Configure the way UTM does (cross file, explicit compilers and flags)
         run: |
@@ -60,7 +60,7 @@ jobs:
           CFLAGS="$F" CXXFLAGS="$F" OBJCFLAGS="$F" LDFLAGS="$F" \
           ../configure --cross-prefix="" --python=/tmp/venv/bin/python3 --target-list=x86_64-softmmu \
             --enable-shared-lib --disable-cocoa --disable-coreaudio --disable-docs --disable-sdl --disable-dbus-display \
-            --disable-opengl --disable-werror -Dhvdbt_engine="$GITHUB_WORKSPACE/vim/Source/HybridHypervisor"
+            --disable-opengl --disable-werror --enable-pvg -Dhvdbt_engine="$GITHUB_WORKSPACE/vim/Source/HybridHypervisor"
           ninja hw/display/libapple_gfx_arm64_bridge.a
       - name: PVG donor for Intel guests (VirtualIntelMac scripts/package-app-runtime.py)
         run: |
