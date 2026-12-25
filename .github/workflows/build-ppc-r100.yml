@@ -3,11 +3,6 @@ on:
   workflow_dispatch:
     inputs:
       runner: { description: 'runner label', default: 'xcode-27' }
-  push:
-    branches: [port-11.2]
-    paths-ignore:
-      - 'roms/openbios-ati-r100/**'
-      - '.github/workflows/build-openbios-r100.yml'
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
