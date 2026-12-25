@@ -745,6 +745,95 @@ static bool ati_2d_gl_fill(ATIVGAState *s, const ATI2DCtx *c)
     return true;
 }
 
+/*
+ * RetroBoot: a plain copy of a frame from a 3D render target onto the
+ * scanout, done by the renderer (ati_3d_present).  Same clipping as the copy
+ * in ati_2d_run; false = do it in VRAM.
+ */
+static bool ati_2d_gl_present(ATIVGAState *s, const ATI2DCtx *c)
+{
+    QemuRect vis;
+    int sx, sy;
+
+    /* need_swap only concerns register colours: a copy moves bytes */
+    if ((c->rop3 >> 16) != 0xcc || c->src_kind != SRC_MEM_COLOR ||
+        c->cmp_en || c->wmask_en || (c->bpp != 16 && c->bpp != 32) ||
+        !qemu_rect_intersect(&c->dst, &c->scissor, &vis)) {
+        return false;
+    }
+    sx = c->sx + (vis.x - c->dst.x);
+    sy = c->sy + (vis.y - c->dst.y);
+    if (!ati_3d_present(s, c->src_offset, c->src_stride, sx, sy,
+                        c->dst_offset, c->dst_stride, vis.x, vis.y,
+                        vis.width, vis.height, c->bypp)) {
+        return false;
+    }
+    trace_ati_2d_op(c->bpp, 0xcc, c->src_kind, vis.x, vis.y, vis.width,
+                    vis.height, c->dst_offset, c->dst_stride);
+    s->accel.ops2d++;
+    s->accel.pixels2d += (uint64_t)vis.width * vis.height;
+    return true;
+}
+
+/*
+ * VRAM bytes a blit reaches: whole rows of the clipped rectangle, from the
+ * destination (write) or a VRAM source (read), plus a pixel of slack (the
+ * bounds check in ati_2d_run lets a row end one pixel past the pitch).
+ * False when the parameters are odd enough that only a full sync is safe.
+ */
+static bool blt_rows(const ATI2DCtx *c, bool src, uint64_t r[2])
+{
+    QemuRect vis;
+    int stride = src ? c->src_stride : c->dst_stride;
+    int64_t y;
+
+    r[0] = r[1] = 0;
+    if (!qemu_rect_intersect(&c->dst, &c->scissor, &vis)) {
+        return true;                    /* nothing drawn */
+    }
+    y = src ? (int64_t)c->sy + (vis.y - c->dst.y) : vis.y;
+    if (stride <= 0 || y < 0) {
+        return false;
+    }
+    r[0] = (src ? c->src_offset : c->dst_offset) + (uint64_t)y * stride;
+    r[1] = (uint64_t)vis.height * stride + 4;
+    return true;
+}
+
+/*
+ * Before a blit: the 3D targets it reads or writes, and those of a HOST_DATA
+ * blit still open (ati_host_data_finish completes it next), come back from
+ * the renderer (ati_3d_sync_vram).  x-2d-sync-range=off reads back every
+ * target, as the 2D engine did before.
+ */
+static void ati_2d_sync(ATIVGAState *s, uint32_t src_source)
+{
+    ATI2DCtx ctx;
+    uint64_t r[3][2];
+    bool ok;
+
+    if (!s->sync2d_range) {
+        ati_3d_sync(s, ATI_SYNC_2D);
+        return;
+    }
+    setup_2d_blt_ctx(s, &ctx);
+    ok = blt_rows(&ctx, false, r[0]);
+    r[1][0] = r[1][1] = 0;
+    if (src_source == DP_SRC_RECT) {
+        ok = ok && blt_rows(&ctx, true, r[1]);
+    }
+    r[2][0] = r[2][1] = 0;
+    if (s->host_data.active) {
+        memcpy(&ctx, s->host_data.ctx, sizeof(ctx));
+        ok = ok && blt_rows(&ctx, false, r[2]);
+    }
+    if (ok) {
+        ati_3d_sync_vram(s, (const uint64_t (*)[2])r, 3);
+    } else {
+        ati_3d_sync(s, ATI_SYNC_2D);
+    }
+}
+
 void ati_2d_blt(ATIVGAState *s)
 {
     ATI2DCtx ctx;
@@ -758,11 +847,11 @@ void ati_2d_blt(ATIVGAState *s)
             if (src_source == DP_SRC_RECT) {
                 ctx.src_kind = src_dt == 3 ? SRC_MEM_COLOR : SRC_MEM_MONO;
             }
-            if (ati_2d_gl_fill(s, &ctx)) {
+            if (ati_2d_gl_fill(s, &ctx) || ati_2d_gl_present(s, &ctx)) {
                 return;
             }
         }
-        ati_3d_sync(s, ATI_SYNC_2D);     /* 2D reads/writes see 3D results */
+        ati_2d_sync(s, src_source);      /* 2D reads/writes see 3D results */
     }
     /* Finish any active HOST_DATA blits before starting a new blit */
     ati_host_data_finish(s);

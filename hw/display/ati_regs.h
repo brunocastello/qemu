@@ -340,6 +340,10 @@
 #define GUI_ACTIVE                              0x80000000
 #define ENGINE_IDLE                             0x0
 
+/* WAIT_UNTIL */
+#define WAIT_2D_IDLECLEAN                       (1 << 16)
+#define WAIT_3D_IDLECLEAN                       (1 << 17)
+
 #define PLL_WR_EN                               0x00000080
 
 #define CLK_PIN_CNTL                            0x01

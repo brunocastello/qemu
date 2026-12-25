@@ -155,6 +155,15 @@ typedef struct ATIAccelStats {
 
 struct ATIVGAState {
     PCIDevice dev;
+    /* RetroBoot: WAIT_UNTIL reads back 2D/3D idle-clean once the engine is
+     * idle (x-wait-until-idle; off = the stored value only) */
+    bool wait_until_idle;
+    /* RetroBoot: a 2D blit reads back only the 3D targets it touches
+     * (x-2d-sync-range; off = every target, as before) */
+    bool sync2d_range;
+    bool track_retire;
+    bool gl_present;
+    bool lazy_readback;         /* RetroBoot: x-lazy-readback */
     /*
      * RetroBoot: backing store for every MMIO register that has no explicit
      * handler, so drivers read back what they wrote (R100 has many such
@@ -232,6 +241,7 @@ void ati_3d_packet(ATIVGAState *s, uint8_t op, const uint32_t *d, unsigned n);
 void ati_3d_reg_write(ATIVGAState *s, hwaddr addr, uint32_t data);
 enum { ATI_SYNC_2D, ATI_SYNC_STATUS, ATI_SYNC_VBLANK, ATI_SYNC_N };
 void ati_3d_sync(ATIVGAState *s, int why);
+void ati_3d_sync_vram(ATIVGAState *s, const uint64_t (*r)[2], int n);
 void ati_3d_sync_range(ATIVGAState *s, uint64_t mc, uint64_t len);
 bool ati_3d_flip(ATIVGAState *s, uint64_t mc, uint64_t len);
 bool ati_3d_range_ready(ATIVGAState *s, uint64_t mc, uint64_t len);
@@ -255,6 +265,15 @@ bool ati_3d_track_info(ATIVGAState *s, uint64_t off, uint32_t *fmt,
  */
 bool ati_3d_fill(ATIVGAState *s, uint32_t dst_offset, int stride, int bypp,
                  int x, int y, int w, int h, uint32_t filler);
+/*
+ * A plain 2D copy (SRCCOPY) of [sx, sx+w) x [sy, sy+h) from a GL-owned render
+ * target onto scanout rows dy..dy+h-1 from x = 0, done in GL and read back
+ * asynchronously (x-gl-present).  False when it doesn't apply; then nothing
+ * has changed.
+ */
+bool ati_3d_present(ATIVGAState *s, uint32_t src_offset, int src_stride,
+                    int sx, int sy, uint32_t dst_offset, int dst_stride,
+                    int dx, int dy, int w, int h, int bypp);
 void ati_scanout_range(ATIVGAState *s, uint64_t *mc, uint64_t *len);
 /* the CRTC runs an extended (non-VGA) mode */
 bool ati_ext_mode(ATIVGAState *s);
