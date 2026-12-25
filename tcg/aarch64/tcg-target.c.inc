@@ -1951,7 +1951,7 @@ static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data, TCGReg addr,
         v = TCG_VEC_TMP0;
     }
     if (is_ld) {
-        tcg_out_ldst_r(s, Ildst_imm_LDRVQ, data, h.base,
+        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRVQ, data, h.base,
                               h.index_ext, h.index);
     }
     if (mop & MO_BSWAP) {
@@ -1960,7 +1960,7 @@ static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data, TCGReg addr,
         tcg_out32(s, 0x6e004000 | (v & 31) << 16 | (v & 31) << 5 | (v & 31));
     }
     if (!is_ld) {
-        tcg_out_ldst_r(s, Ildst_imm_STRVQ, v, h.base,
+        tcg_out_insn_ldst_reg(s, Ildst_imm_STRVQ, v, h.base,
                               h.index_ext, h.index);
     }
 

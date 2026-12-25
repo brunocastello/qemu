@@ -1799,52 +1799,52 @@ void ppc_vfparith_ref(void *opaque, uint32_t desc, VFParithBuf *buf)
 
     switch (desc & VFPARITH_OP_MASK) {
     case VFPARITH_ADD:
-        helper_vaddfp(env, r, a, b);
+        HELPER(vaddfp)(env, r, a, b);
         break;
     case VFPARITH_SUB:
-        helper_vsubfp(env, r, a, b);
+        HELPER(vsubfp)(env, r, a, b);
         break;
     case VFPARITH_MADD:
-        helper_vmaddfp(env, r, a, b, c);
+        HELPER(vmaddfp)(env, r, a, b, c);
         break;
     case VFPARITH_NMSUB:
-        helper_vnmsubfp(env, r, a, b, c);
+        HELPER(vnmsubfp)(env, r, a, b, c);
         break;
     case VFPARITH_RE:
-        helper_vrefp(env, r, b);
+        HELPER(vrefp)(env, r, b);
         break;
     case VFPARITH_RSQRT:
-        helper_vrsqrtefp(env, r, b);
+        HELPER(vrsqrtefp)(env, r, b);
         break;
     case VFPARITH_MAX:
-        helper_vmaxfp(env, r, a, b);
+        HELPER(vmaxfp)(env, r, a, b);
         break;
     case VFPARITH_MIN:
-        helper_vminfp(env, r, a, b);
+        HELPER(vminfp)(env, r, a, b);
         break;
     case VFPARITH_RIN:
-        helper_vrfin(env, r, b);
+        HELPER(vrfin)(env, r, b);
         break;
     case VFPARITH_RIZ:
-        helper_vrfiz(env, r, b);
+        HELPER(vrfiz)(env, r, b);
         break;
     case VFPARITH_RIP:
-        helper_vrfip(env, r, b);
+        HELPER(vrfip)(env, r, b);
         break;
     case VFPARITH_RIM:
-        helper_vrfim(env, r, b);
+        HELPER(vrfim)(env, r, b);
         break;
     case VFPARITH_CMPEQ:
-        helper_vcmpeqfp(env, r, a, b);
+        HELPER(vcmpeqfp)(env, r, a, b);
         break;
     case VFPARITH_CMPGE:
-        helper_vcmpgefp(env, r, a, b);
+        HELPER(vcmpgefp)(env, r, a, b);
         break;
     case VFPARITH_CMPGT:
-        helper_vcmpgtfp(env, r, a, b);
+        HELPER(vcmpgtfp)(env, r, a, b);
         break;
     case VFPARITH_CMPB:
-        helper_vcmpbfp(env, r, a, b);
+        HELPER(vcmpbfp)(env, r, a, b);
         break;
     default:
         g_assert_not_reached();
