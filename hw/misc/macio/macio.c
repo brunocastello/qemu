@@ -490,7 +490,7 @@ static const Property macio_newworld_properties[] = {
     DEFINE_PROP_BOOL("has-pmu", NewWorldMacIOState, has_pmu, false),
     DEFINE_PROP_BOOL("has-adb", NewWorldMacIOState, has_adb, false),
     DEFINE_PROP_BOOL("k2", NewWorldMacIOState, k2, false),
-    DEFINE_AUDIO_PROPERTIES(NewWorldMacIOState, sound.card),
+    DEFINE_AUDIO_PROPERTIES(NewWorldMacIOState, sound.audio_be),
 };
 
 static void macio_newworld_class_init(ObjectClass *oc, const void *data)
