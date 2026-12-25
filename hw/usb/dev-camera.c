@@ -35,7 +35,7 @@ enum {
 
 struct USBCameraState {
     USBDevice dev;
-    CharBackend chr;
+    CharFrontend chr;
     char *names_path;
     uint32_t functions;
     unsigned nfunctions;
