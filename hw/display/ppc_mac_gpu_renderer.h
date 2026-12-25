@@ -280,7 +280,7 @@ typedef struct PPCMacGPURenderer {
      *
      * The backend should create or update a surface from the VRAM contents
      * described by the scanout descriptor. Returns a DisplaySurface that
-     * the caller can pass to dpy_gfx_replace_surface().
+     * the caller can pass to qemu_console_set_surface().
      *
      * The returned surface is owned by the backend and must remain valid
      * until the next call to scanout() or fini().
