@@ -52,7 +52,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(PowerEmuPad, POWEREMU_GAMEPAD)
 struct PowerEmuPad {
     USBDevice dev;
     char *path;
-    CharBackend chr;            /* instead of path: readings from a chardev */
+    CharFrontend chr;            /* instead of path: readings from a chardev */
 
     QIOChannelSocket *sioc;
     guint watch;
