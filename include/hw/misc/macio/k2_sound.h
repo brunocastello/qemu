@@ -8,7 +8,7 @@
 #define HW_MISC_MACIO_K2_SOUND_H
 
 #include "hw/i2c/i2c.h"
-#include "audio/audio.h"
+#include "qemu/audio.h"
 #include "qemu/timer.h"
 #include "system/memory.h"
 
@@ -52,7 +52,7 @@ typedef struct K2SoundState {
     uint32_t frame_count_bias;
     K2I2SDir dir[2];            /* 0 out, 1 in */
 
-    QEMUSoundCard card;
+    AudioBackend *audio_be;
     I2CSlave *codec;
     SWVoiceOut *voice;
     int voice_rate;
