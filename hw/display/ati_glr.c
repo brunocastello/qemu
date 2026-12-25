@@ -375,12 +375,12 @@ static void decode_row(const uint8_t *src, uint8_t *dst, unsigned w,
                 w2 |= (uint32_t)src[pa - row_base] << (8 * b);
             }
             int y0, y1, u, vv;
-            if (fmt == ATI_FMT_VYUY422) {   /* V Y1 U Y0 from msb */
-                y0 = (w2 >> 8) & 0xff; u = w2 & 0xff;
-                y1 = (w2 >> 24) & 0xff; vv = (w2 >> 16) & 0xff;
-            } else {                        /* Y V Y U */
-                y0 = w2 & 0xff; vv = (w2 >> 8) & 0xff;
-                y1 = (w2 >> 16) & 0xff; u = (w2 >> 24) & 0xff;
+            if (fmt == ATI_FMT_VYUY422) {   /* V Y1 U Y0 from msb: YUY2 */
+                y0 = w2 & 0xff; u = (w2 >> 8) & 0xff;
+                y1 = (w2 >> 16) & 0xff; vv = (w2 >> 24) & 0xff;
+            } else {                        /* Y1 V Y0 U from msb: UYVY */
+                u = w2 & 0xff; y0 = (w2 >> 8) & 0xff;
+                vv = (w2 >> 16) & 0xff; y1 = (w2 >> 24) & 0xff;
             }
             yuv_to_rgba(x & 1 ? y1 : y0, u, vv, o);
             break;
