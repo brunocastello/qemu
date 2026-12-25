@@ -955,6 +955,13 @@ static const TCGConstraintSet constraint_sets[] = {
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4)
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4)
 
+#ifdef TCG_TARGET_NEED_OOL
+static int tcg_out_ool_finalize(TCGContext *s);
+static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+                            TCGRegSet allocated_regs,
+                            TCGRegSet preferred_regs, bool rev);
+#endif
+
 #include "tcg-target.c.inc"
 
 #if !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_TCG_THREADED_INTERPRETER)
@@ -2428,6 +2435,16 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_fcvt_vec:
         return type == TCG_TYPE_V64 && TCG_TARGET_HAS_v64
             && TCG_TARGET_HAS_fp_vec;
+    case INDEX_op_vfparith_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_vfparith_vec;
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_st_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_qemu_ldst_vec;
+    case INDEX_op_f32to64_vec:
+    case INDEX_op_f64to32_vec:
+        return type == TCG_TYPE_V64 && has_type && TCG_TARGET_HAS_fcvt_vec;
 
     default:
         tcg_debug_assert(op > INDEX_op_last_generic && op < NB_OPS);
@@ -2873,6 +2890,8 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_st8_i32:
             case INDEX_op_qemu_ld_i64:
             case INDEX_op_qemu_st_i64:
+            case INDEX_op_qemu_ld_vec:
+            case INDEX_op_qemu_st_vec:
             case INDEX_op_qemu_ld_i128:
             case INDEX_op_qemu_st_i128:
                 {
@@ -6504,6 +6523,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (i < 0) {
         return i;
     }
+#ifdef TCG_TARGET_NEED_OOL
+    i = tcg_out_ool_finalize(s);
+    if (i < 0) {
+        return i;
+    }
+#endif
     i = tcg_out_pool_finalize(s);
     if (i < 0) {
         return i;

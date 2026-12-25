@@ -286,6 +286,16 @@ DEF(tbl_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(fop_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(ffma_vec, 1, 3, 1, TCG_OPF_VECTOR)
 DEF(fcvt_vec, 1, 1, 1, TCG_OPF_VECTOR)
+/* r = 4 x single on the host; see tcg_gen_vfparith_vec() */
+DEF(vfparith_vec, 1, 3, 1, TCG_OPF_VECTOR)
+/* MO_128 guest memory <-> V128; see tcg_gen_qemu_ld_vec_chk() */
+DEF(qemu_ld_vec, 1, 1, 1,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+DEF(qemu_st_vec, 0, 2, 1,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+/* single <-> double; see tcg_gen_f32to64_vec() */
+DEF(f32to64_vec, 1, 1, 0, TCG_OPF_VECTOR)
+DEF(f64to32_vec, 1, 1, 0, TCG_OPF_VECTOR)
 
 DEF(last_generic, 0, 0, 0, TCG_OPF_NOT_PRESENT)
 

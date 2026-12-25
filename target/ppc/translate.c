@@ -81,6 +81,8 @@ static TCGv cpu_reserve_val2;
 static TCGv cpu_fpscr;
 static TCGv_i32 cpu_access_type;
 
+static void native_vmx_init(void);
+
 void ppc_translate_init(void)
 {
     int i;
@@ -163,6 +165,8 @@ void ppc_translate_init(void)
     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
                                              offsetof(CPUPPCState, access_type),
                                              "access_type");
+
+    native_vmx_init();
 }
 
 /* internal defines */
