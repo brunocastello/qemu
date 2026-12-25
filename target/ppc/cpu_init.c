@@ -6943,6 +6943,12 @@ static void ppc_cpu_realize(DeviceState *dev, Error **errp)
     PowerPCCPUClass *pcc = POWERPC_CPU_GET_CLASS(cpu);
     Error *local_err = NULL;
 
+#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+    if (tcg_enabled() && env->mmu_model == POWERPC_MMU_64B) {
+        ppc_hash64_slb_sets_init();
+    }
+#endif
+
     cpu_common_realize(cs, &local_err);
     if (local_err != NULL) {
         error_propagate(errp, local_err);
@@ -7341,6 +7347,7 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
     /* clean any pending stop state */
     env->resume_as_sreset = 0;
 #endif
+    ppc_fprf_clear(env);
     hreg_compute_hflags(env);
     env->reserve_addr = (target_ulong)-1ULL;
     /* Be sure no exception or interrupt is pending */
@@ -7707,6 +7714,7 @@ void ppc_cpu_dump_state(CPUState *cs, FILE *f, int flags)
                 qemu_fprintf(f, "\n");
             }
         }
+        ppc_fprf_sync(env);
         qemu_fprintf(f, "FPSCR " TARGET_FMT_lx "\n", env->fpscr);
     }
 
