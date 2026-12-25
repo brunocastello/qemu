@@ -24,6 +24,7 @@
 #include "system/whpx.h"
 #include "system/mshv.h"
 #include "system/cpu-timers.h"
+#include "exec/icount.h"
 #include "trace.h"
 
 #include "hw/i386/x86.h"
