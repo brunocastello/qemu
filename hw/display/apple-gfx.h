@@ -10,8 +10,8 @@
 
 #include "qemu/queue.h"
 #include "qemu/notify.h"
-#include "exec/memory.h"
-#include "hw/qdev-properties.h"
+#include "system/memory.h"
+#include "hw/core/qdev-properties.h"
 #include "ui/surface.h"
 #include <dispatch/dispatch.h>
 

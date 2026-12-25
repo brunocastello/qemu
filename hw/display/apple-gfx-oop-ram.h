@@ -1,7 +1,7 @@
 /* Local experimental PVG helper RAM export. SPDX-License-Identifier: MIT */
 #ifndef APPLE_GFX_OOP_RAM_H
 #define APPLE_GFX_OOP_RAM_H
-#include "exec/ramblock.h" /* QEMU 10 */
+#include "system/ramblock.h"
 #include "apple-gfx-oop-wire.h"
 #include <spawn.h>
 #include <sys/socket.h>
