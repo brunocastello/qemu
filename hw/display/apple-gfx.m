@@ -16,10 +16,11 @@
 #include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
+#include "qapi/qapi-builtin-type-infos.h"
 #include "qapi/visitor.h"
 #include "qapi/error.h"
-#include "block/aio-wait.h"
-#include "exec/address-spaces.h"
+#include "qemu/aio-wait.h"
+#include "system/address-spaces.h"
 #include "system/dma.h"
 #include "migration/blocker.h"
 #include "migration/misc.h"
@@ -80,8 +81,8 @@ void *apple_gfx_donor_handle(void)
 
 /*
  * VirtualIntelMac's QEMU 11 tree adds a Metal scanout hook to the console.
- * UTM's QEMU 10 console has none: frames always reach the listeners through
- * the shared surface (dpy_gfx_update_full). The scanout hook is therefore
+ * UTM's QEMU console has none: frames always reach the listeners through
+ * the shared surface (qemu_console_update_full). The scanout hook is therefore
  * never taken, and the stub only returns ownership of the frame.
  */
 static inline bool qemu_console_has_metal(QemuConsole *con)
@@ -129,9 +130,9 @@ static void apple_gfx_oop_cursor_bh(void *opaque)
     if (job->cursor) {
         if (s->cursor) { cursor_unref(s->cursor); }
         s->cursor = job->cursor;
-        dpy_cursor_define(s->con, s->cursor);
+        qemu_console_set_cursor(s->con, s->cursor);
     } else {
-        dpy_mouse_set(s->con, (int32_t)job->message.offset,
+        qemu_console_set_mouse(s->con, (int32_t)job->message.offset,
             (int32_t)(job->message.offset >> 32), job->message.value != 0);
     }
     g_free(job);
@@ -265,14 +266,14 @@ static void apple_gfx_oop_frame_bh(void *opaque)
         [s->texture release]; s->texture = texture;
         s->surface = qemu_create_displaysurface_from(c->frame_width,
             c->frame_height, PIXMAN_x8r8g8b8, stride, c->frame);
-        dpy_gfx_replace_surface(s->con, s->surface);
+        qemu_console_set_surface(s->con, s->surface);
     }
     /* Both Metal and software consumers reference the shared frame directly.
      * FRAME_ACK prevents reuse until the Metal presentation has completed. */
     if (qemu_console_has_metal(s->con)) {
         qemu_console_metal_scanout(s->con, s->texture, apple_gfx_oop_frame_ack, c);
     } else {
-        dpy_gfx_update_full(s->con);
+        qemu_console_update_full(s->con);
         apple_gfx_oop_frame_ack(c);
     }
 }
@@ -651,8 +652,8 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
             }
             if (s->gfx_update_requested) {
                 s->gfx_update_requested = false;
-                dpy_gfx_update_full(s->con);
-                graphic_hw_update_done(s->con);
+                qemu_console_update_full(s->con);
+                qemu_console_hw_update_done(s->con);
                 s->new_frame_ready = false;
             } else {
                 s->new_frame_ready = true;
@@ -670,27 +671,26 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
     }
 }
 
-/* QEMU 10: gfx_update is asynchronous; completion is graphic_hw_update_done. */
-static void apple_gfx_fb_update_display(void *opaque)
+static bool apple_gfx_fb_update_display(void *opaque)
 {
     AppleGFXState *s = opaque;
+    bool done = true;
 
     assert(bql_locked());
 
     if (s->oop || s->app) {
-        dpy_gfx_update_full(s->con);
-        graphic_hw_update_done(s->con);
-        return;
+        qemu_console_update_full(s->con);
+        return true;
     }
     if (s->new_frame_ready) {
-        dpy_gfx_update_full(s->con);
+        qemu_console_update_full(s->con);
         s->new_frame_ready = false;
-        graphic_hw_update_done(s->con);
     } else if (s->pending_frames > 0) {
         s->gfx_update_requested = true;
-    } else {
-        graphic_hw_update_done(s->con);
+        done = false;
     }
+
+    return done;
 }
 
 static NSArray<PGDisplayMode *> *apple_gfx_modes_around(uint32_t width, uint32_t height);
@@ -743,7 +743,6 @@ static void apple_gfx_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
 
 static const GraphicHwOps apple_gfx_fb_ops = {
     .gfx_update = apple_gfx_fb_update_display,
-    .gfx_update_async = true,
     .ui_info = apple_gfx_ui_info,
 };
 
@@ -787,7 +786,7 @@ static void set_mode(AppleGFXState *s, uint32_t width, uint32_t height)
             (s->texture.storageMode == MTLStorageModeManaged);
     }
 
-    dpy_gfx_replace_surface(s->con, s->surface);
+    qemu_console_set_surface(s->con, s->surface);
 }
 
 static void update_cursor(AppleGFXState *s)
@@ -799,7 +798,7 @@ static void update_cursor(AppleGFXState *s)
             .width = qatomic_read(&s->cursor_show) };
         app_send(s->app, m, nil);
     }
-    dpy_mouse_set(s->con, s->pgdisp.cursorPosition.x,
+    qemu_console_set_mouse(s->con, s->pgdisp.cursorPosition.x,
                            s->pgdisp.cursorPosition.y, qatomic_read(&s->cursor_show));
 }
 
@@ -856,7 +855,7 @@ static void set_cursor_glyph(void *opaque)
             }
             px_data += padding_bytes_per_row;
         }
-        dpy_cursor_define(s->con, s->cursor);
+        qemu_console_set_cursor(s->con, s->cursor);
         if (s->app && width <= 256 && height <= 256) {
             AppleGFXAppMessage m = { .magic = APPLE_GFX_APP_MAGIC,
                 .operation = APPLE_GFX_APP_CURSOR_GLYPH,
@@ -1684,10 +1683,10 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
             error_setg(errp, "PVG shared scanout texture import failed");
             apple_gfx_oop_exit(&c->exit_notifier, NULL); return false;
         }
-        s->con = graphic_console_init(dev, 0, &apple_gfx_fb_ops, s);
+        s->con = qemu_graphic_console_create(dev, 0, &apple_gfx_fb_ops, s);
         s->surface = qemu_create_displaysurface_from(APPLE_GFX_OOP_WIDTH,
             APPLE_GFX_OOP_HEIGHT, PIXMAN_x8r8g8b8, APPLE_GFX_OOP_STRIDE, c->frame);
-        dpy_gfx_replace_surface(s->con, s->surface);
+        qemu_console_set_surface(s->con, s->surface);
         /* This blocks for the lifetime of the VM. Keeping it on a global GCD
          * pool can starve the MMIO jobs that supply the very replies it reads,
          * freezing every vCPU behind BQL. A dedicated blocking reader also
@@ -1855,7 +1854,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                 (size_t)desc.mmioLength, app_configured_refresh_hz());
     }
 
-    s->con = graphic_console_init(dev, 0, &apple_gfx_fb_ops, s);
+    s->con = qemu_graphic_console_create(dev, 0, &apple_gfx_fb_ops, s);
     return true;
 }
 
@@ -1935,6 +1934,7 @@ separator_error:
 
 const PropertyInfo qdev_prop_apple_gfx_display_mode = {
     .type  = "display_mode",
+    .qapi_type = &str_type_info,
     .description =
         "Display mode in pixels and Hertz, as <width>x<height>@<refresh-rate> "
         "Example: 3840x2160@60",

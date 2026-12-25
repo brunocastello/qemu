@@ -18,9 +18,9 @@
 #ifdef __APPLE__
 
 #include "cpu.h"
-#include "exec/memory.h"
-#include "exec/address-spaces.h"
-#include "exec/ram_addr.h"
+#include "system/memory.h"
+#include "system/address-spaces.h"
+#include "system/ram_addr.h"
 #include "qemu/rcu.h"
 
 #include <pthread.h>
