@@ -6338,17 +6338,6 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
             dst_offset, dst_pitch, dst_x, dst_y, blit_w, blit_h);
 
     /* Source type 3 = HOST data */
-=======
-    if (src_type == 3 && unlikely(r300_ww_in(dst_offset + (uint64_t)dst_y * dst_pitch,
-                                             (uint64_t)blit_h * dst_pitch))) {
-        qemu_log("r300 writewatch: host data blit -> dst=0x%x/%u (%u,%u) %ux%u gmc=%08x "
-                 "dp_datatype=%08x dp_cntl=%08x surface_cntl=%08x src_swap=%u "
-                 "dst_swap=%u cp_rb_cntl=%08x 172c=%08x\n", dst_offset, dst_pitch,
-                 dst_x, dst_y, blit_w, blit_h, gmc, s->regs.dp_datatype,
-                 s->regs.dp_cntl, s->regs.surface_cntl, s->r300_src_swap,
-                 s->r300_shadow[0x15D0 / 4] & 3, s->regs.cp_rb_cntl,
-                 s->r300_shadow[0x172C / 4]);
-    }
     if (src_type == 3) {
         s->host_data_offset = dst_offset;
         s->host_data_pitch = dst_pitch;
@@ -11975,7 +11964,7 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
         }
     }
 
-    if (unlikely(trace_event_get_state(TRACE_PPC_MAC_GPU_MMIO_READ))) {
+    if (unlikely(trace_event_get_state_backends(TRACE_PPC_MAC_GPU_MMIO_READ))) {
         trace_ppc_mac_gpu_mmio_read(size, addr, ppc_mac_gpu_reg_name(addr), val);
     }
     if (unlikely(s->r3_dump && s->r3 && s->r3->draws && s->r3_trace_lines < 40000)) {
@@ -14610,9 +14599,7 @@ static const VMStateDescription vmstate_ppc_mac_gpu = {
     .post_load = ppc_mac_gpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(pci, PPCMacGPUState),
-        VMSTATE_UINT32_EQUAL(regs_size, PPCMacGPUState,
-                             "this machine was saved by a build whose "
-                             "graphics registers were laid out differently"),
+        VMSTATE_UINT32_EQUAL(regs_size, PPCMacGPUState),
         VMSTATE_BUFFER_UNSAFE(regs, PPCMacGPUState, 1, sizeof(PPCMacGPURegs)),
         VMSTATE_BOOL(display_invalid, PPCMacGPUState),
         /*
