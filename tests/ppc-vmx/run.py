@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build vmx_test.c as a raw mac99 firmware image, run it, report results.
 
-usage: run.py [--fpdiff | --fpdiff-strict] [path/to/qemu-system-ppc]
+usage: run.py [--fpdiff | --fpdiff-strict | --vmxdiff] [path/to/qemu-system-ppc]
 
 --fpdiff runs the scalar FP cases with the inline FP ops off and on and
 compares results and FPSCR; --fpdiff-strict compares the inline results
 with softfloat's (PPC_STRICT_FP=1), whose FPSCR also has the inexact bits.
+--vmxdiff does the same for the AltiVec FP ops: helpers against inline.
 
 Needs Homebrew llvm (clang with the PowerPC target) and lld.
 """
@@ -111,7 +112,8 @@ def fpdiff(img, out, strict=False):
         if strict and native == '0':
             env['PPC_STRICT_FP'] = '1'
         q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
-                              '-bios', img, '-display', 'none',
+                              '-bios', img, '-vga', 'none',
+                              '-display', 'none',
                               '-serial', 'none', '-monitor',
                               f'unix:{sock},server=on,wait=off'],
                              stdout=subprocess.DEVNULL, env=env)
@@ -148,14 +150,74 @@ def fpdiff(img, out, strict=False):
     return bad
 
 
+VMD_BASE = 0x02000000
+VMD_REC = 20 * 4
+VMD_OPS = ['vaddfp', 'vsubfp', 'vmaxfp', 'vminfp', 'vcmpeqfp', 'vcmpgefp', 'vcmpgtfp', 'vcmpbfp', 'vcmpeqfp.', 'vcmpgefp.', 'vcmpgtfp.', 'vcmpbfp.', 'vrefp', 'vrsqrtefp', 'vrfin', 'vrfiz', 'vrfip', 'vrfim', 'vmaddfp', 'vnmsubfp', 'vcfsx,0', 'vcfsx,1', 'vcfsx,8', 'vcfsx,31', 'vcfux,0', 'vcfux,1', 'vcfux,8', 'vcfux,31', 'vctsxs,0', 'vctsxs,1', 'vctsxs,8', 'vctsxs,31', 'vctuxs,0', 'vctuxs,1', 'vctuxs,8', 'vctuxs,31']
+
+
+def vmxdiff(img, out):
+    """Run the AltiVec FP cases with the helpers and inline; compare them."""
+    import struct
+    dumps = []
+    for native in ('0', '1'):
+        sock = os.path.join(out, f'vmon{native}.sock')
+        env = dict(os.environ, PPC_NATIVE_VMX=native, PPC_NATIVE_VMXMEM=native,
+                   PPC_NATIVE_FPCVT=native)
+        q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
+                              '-bios', img, '-vga', 'none',
+                              '-display', 'none',
+                              '-serial', 'none', '-monitor',
+                              f'unix:{sock},server=on,wait=off'],
+                             stdout=subprocess.DEVNULL, env=env)
+        try:
+            mon = Monitor(sock)
+            for _ in range(1200):
+                if mon.words(RESULTS, 1) == [0x564d5854]:
+                    break
+                time.sleep(0.25)
+            else:
+                sys.exit('test did not finish')
+            n = mon.words(RESULTS + 0x284 * 4, 1)[0]
+            path = os.path.join(out, f'vmd{native}.bin')
+            mon.cmd(f'pmemsave {VMD_BASE:#x} {n * VMD_REC} "{path}"')
+            dumps.append(open(path, 'rb').read())
+            for name, i in (('lfs/fmadds/stfs x4', 0x205),
+                            ('lvx/vsubfp/vaddfp/stvx', 0x212),
+                            ('vmaddfp x4', 0x204)):
+                t = mon.words(RESULTS + i * 4, 1)[0] / 25e3
+                print(f'bench native={native} {name:24s} {t:8.1f} ms')
+        finally:
+            q.kill()
+    n = len(dumps[0]) // VMD_REC
+    bad = {}
+    for i in range(n):
+        a, b = (d[i * VMD_REC:(i + 1) * VMD_REC] for d in dumps)
+        if a != b:
+            w = struct.unpack('>20I', a)
+            v = struct.unpack('>20I', b)
+            name = VMD_OPS[w[18] & 0xff]
+            bad[name] = bad.get(name, 0) + 1
+            if bad[name] <= 2:
+                h = lambda x: ' '.join(f'{y:08x}' for y in x)
+                print(f'MISMATCH {name} nj {w[18] >> 8 & 1} form {w[18] >> 9}\n'
+                      f'  a={h(w[:4])} b={h(w[4:8])} c={h(w[8:12])}\n'
+                      f'  helper: {h(w[12:16])} vscr {w[16]:x} cr6 {w[17]:x}\n'
+                      f'  native: {h(v[12:16])} vscr {v[16]:x} cr6 {v[17]:x}')
+    print(f'{n} AltiVec FP cases compared, mismatches: {bad or 0}')
+    return n == 0 or bool(bad)
+
+
 def main():
     out = tempfile.mkdtemp(prefix='ppc-vmx-')
     img = build(out)
     if '--fpdiff' in sys.argv or '--fpdiff-strict' in sys.argv:
         sys.exit(1 if fpdiff(img, out, '--fpdiff-strict' in sys.argv) else 0)
+    if '--vmxdiff' in sys.argv:
+        sys.exit(1 if vmxdiff(img, out) else 0)
     sock = os.path.join(out, 'mon.sock')
     q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
-                          '-bios', img, '-display', 'none', '-serial', 'none',
+                          '-bios', img, '-vga', 'none',
+                              '-display', 'none', '-serial', 'none',
                           '-monitor', f'unix:{sock},server=on,wait=off'],
                          stdout=subprocess.DEVNULL)
     try:
@@ -181,7 +243,12 @@ def main():
         for name, t in zip(BENCH, mon.words(RESULTS + 0x800, len(BENCH))):
             print(f'bench {name:36s} {t / tbfreq * 1e3:8.1f} ms')
         print(f'{checks} checks, {fails} failures')
-        sys.exit(1 if fails else 0)
+        ls = mon.words(RESULTS + 0x280 * 4, 2)
+        print(f'{ls[0]} lfs/stfs checks, {ls[1]} failures')
+        for k in range(min(ls[1], 4)):
+            p = mon.words(RESULTS + 0x2a0 * 4 + k * 32, 7)
+            print('  ' + ' '.join(f'{w:08x}' for w in p))
+        sys.exit(1 if fails or ls[1] or not ls[0] else 0)
     finally:
         q.kill()
 

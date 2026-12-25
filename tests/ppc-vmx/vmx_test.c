@@ -1067,6 +1067,194 @@ static void fp_diff(uint32_t *seed)
     asm volatile("mtfsfi 7,0");
 }
 
+/*
+ * Differential test for the AltiVec floating point ops: every op on lanes
+ * from all the classes that decide between the host's result and the
+ * helper's, in both VSCR[NJ] modes.  Each case stores a, b, c, the result,
+ * and VSCR[SAT], CR6 and its id at VMD_BASE; run.py --vmxdiff runs this
+ * with PPC_NATIVE_VMX=0 and =1 and compares the two memory images.
+ */
+#define VMD_BASE    0x02000000u
+#define VMD_BUF     0x00200000u
+
+static uint32_t vmd_lane(uint32_t *seed)
+{
+    static const uint32_t special[] = {
+        0x00000000, 0x80000000, 0x00000001, 0x807fffff, 0x007fffff,
+        0x00800000, 0x80800000, 0x00800001, 0x00ffffff, 0x01000000,
+        0x81000000, 0x01000001, 0x3f800000, 0xbf800000, 0x7f7fffff,
+        0xff7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00123,
+        0x7f800001, 0xffa00000, 0x4f000000, 0xcf000000, 0x4f800000,
+        0xcf000001, 0x4effffff, 0x3f000000, 0x3fc00000, 0xbfc00000,
+        0x4b000000, 0x4affffff, 0x5f3759df, 0x7e800000, 0x7e800001,
+        0xffffffff, 0x7fffffff, 0x20000000, 0x1f800000, 0x40400000,
+    };
+    uint32_t r = rnd(seed), m = rnd(seed);
+
+    switch (r & 7) {
+    case 0: case 1:
+        return special[(r >> 3) % (sizeof(special) / sizeof(special[0]))];
+    case 2:             /* anything */
+        return m;
+    case 3:             /* near the bottom of the range */
+        return (m & 0x807fffff) | ((r >> 8) % 40) << 23;
+    default:            /* moderate exponents */
+        return (m & 0x807fffff) | (100 + (r >> 8) % 54) << 23;
+    }
+}
+
+#define VD_ASM(insn) \
+    asm volatile("lvx 1,0,%1\n\tlvx 2,%2,%1\n\tlvx 3,%3,%1\n\tlvx 5,%4,%1\n\t" \
+                 "mtvscr 5\n\t" insn "\n\tstvx 4,%5,%1\n\tmfvscr 6\n\t" \
+                 "stvx 6,%6,%1\n\tmfcr %0" \
+                 : "=r"(cr) : "b"(buf), "b"(16), "b"(32), "b"(48), "b"(64), \
+                   "b"(80) : "v1", "v2", "v3", "v4", "v5", "v6", "cr6", "memory")
+
+/* v4 = op(v1 = a, v2 = b, v3 = c); form 1 writes v1 first.  CR6 if set */
+static uint32_t vmd_one(volatile uint32_t *buf, int op, int form)
+{
+    uint32_t cr;
+
+    switch (op) {
+    case 0: if (form) { VD_ASM("vaddfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vaddfp 4,1,2"); }
+             return 0;
+    case 1: if (form) { VD_ASM("vsubfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vsubfp 4,1,2"); }
+             return 0;
+    case 2: if (form) { VD_ASM("vmaxfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vmaxfp 4,1,2"); }
+             return 0;
+    case 3: if (form) { VD_ASM("vminfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vminfp 4,1,2"); }
+             return 0;
+    case 4: if (form) { VD_ASM("vcmpeqfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpeqfp 4,1,2"); }
+             return 0;
+    case 5: if (form) { VD_ASM("vcmpgefp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpgefp 4,1,2"); }
+             return 0;
+    case 6: if (form) { VD_ASM("vcmpgtfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpgtfp 4,1,2"); }
+             return 0;
+    case 7: if (form) { VD_ASM("vcmpbfp 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpbfp 4,1,2"); }
+             return 0;
+    case 8: if (form) { VD_ASM("vcmpeqfp. 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpeqfp. 4,1,2"); }
+             return cr & 0xf0;
+    case 9: if (form) { VD_ASM("vcmpgefp. 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpgefp. 4,1,2"); }
+             return cr & 0xf0;
+    case 10: if (form) { VD_ASM("vcmpgtfp. 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpgtfp. 4,1,2"); }
+             return cr & 0xf0;
+    case 11: if (form) { VD_ASM("vcmpbfp. 1,1,2\n\tvor 4,1,1"); } else { VD_ASM("vcmpbfp. 4,1,2"); }
+             return cr & 0xf0;
+    case 12: if (form) { VD_ASM("vrefp 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrefp 4,1"); }
+             return 0;
+    case 13: if (form) { VD_ASM("vrsqrtefp 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrsqrtefp 4,1"); }
+             return 0;
+    case 14: if (form) { VD_ASM("vrfin 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrfin 4,1"); }
+             return 0;
+    case 15: if (form) { VD_ASM("vrfiz 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrfiz 4,1"); }
+             return 0;
+    case 16: if (form) { VD_ASM("vrfip 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrfip 4,1"); }
+             return 0;
+    case 17: if (form) { VD_ASM("vrfim 1,1\n\tvor 4,1,1"); } else { VD_ASM("vrfim 4,1"); }
+             return 0;
+    case 18: if (form) { VD_ASM("vmaddfp 1,1,3,2\n\tvor 4,1,1"); } else { VD_ASM("vmaddfp 4,1,3,2"); }
+             return 0;
+    case 19: if (form) { VD_ASM("vnmsubfp 1,1,3,2\n\tvor 4,1,1"); } else { VD_ASM("vnmsubfp 4,1,3,2"); }
+             return 0;
+    case 20: if (form) { VD_ASM("vcfsx 1,1,0\n\tvor 4,1,1"); } else { VD_ASM("vcfsx 4,1,0"); }
+             return 0;
+    case 21: if (form) { VD_ASM("vcfsx 1,1,1\n\tvor 4,1,1"); } else { VD_ASM("vcfsx 4,1,1"); }
+             return 0;
+    case 22: if (form) { VD_ASM("vcfsx 1,1,8\n\tvor 4,1,1"); } else { VD_ASM("vcfsx 4,1,8"); }
+             return 0;
+    case 23: if (form) { VD_ASM("vcfsx 1,1,31\n\tvor 4,1,1"); } else { VD_ASM("vcfsx 4,1,31"); }
+             return 0;
+    case 24: if (form) { VD_ASM("vcfux 1,1,0\n\tvor 4,1,1"); } else { VD_ASM("vcfux 4,1,0"); }
+             return 0;
+    case 25: if (form) { VD_ASM("vcfux 1,1,1\n\tvor 4,1,1"); } else { VD_ASM("vcfux 4,1,1"); }
+             return 0;
+    case 26: if (form) { VD_ASM("vcfux 1,1,8\n\tvor 4,1,1"); } else { VD_ASM("vcfux 4,1,8"); }
+             return 0;
+    case 27: if (form) { VD_ASM("vcfux 1,1,31\n\tvor 4,1,1"); } else { VD_ASM("vcfux 4,1,31"); }
+             return 0;
+    case 28: if (form) { VD_ASM("vctsxs 1,1,0\n\tvor 4,1,1"); } else { VD_ASM("vctsxs 4,1,0"); }
+             return 0;
+    case 29: if (form) { VD_ASM("vctsxs 1,1,1\n\tvor 4,1,1"); } else { VD_ASM("vctsxs 4,1,1"); }
+             return 0;
+    case 30: if (form) { VD_ASM("vctsxs 1,1,8\n\tvor 4,1,1"); } else { VD_ASM("vctsxs 4,1,8"); }
+             return 0;
+    case 31: if (form) { VD_ASM("vctsxs 1,1,31\n\tvor 4,1,1"); } else { VD_ASM("vctsxs 4,1,31"); }
+             return 0;
+    case 32: if (form) { VD_ASM("vctuxs 1,1,0\n\tvor 4,1,1"); } else { VD_ASM("vctuxs 4,1,0"); }
+             return 0;
+    case 33: if (form) { VD_ASM("vctuxs 1,1,1\n\tvor 4,1,1"); } else { VD_ASM("vctuxs 4,1,1"); }
+             return 0;
+    case 34: if (form) { VD_ASM("vctuxs 1,1,8\n\tvor 4,1,1"); } else { VD_ASM("vctuxs 4,1,8"); }
+             return 0;
+    case 35: if (form) { VD_ASM("vctuxs 1,1,31\n\tvor 4,1,1"); } else { VD_ASM("vctuxs 4,1,31"); }
+             return 0;
+    }
+    return 0;
+}
+
+#define VMD_NOPS    36
+
+static void vmx_diff(uint32_t *seed)
+{
+    volatile uint32_t *buf = (volatile uint32_t *)VMD_BUF;
+    volatile uint32_t *out = (volatile uint32_t *)VMD_BASE;
+    uint32_t n = 0, t0;
+    int i;
+
+    for (int nj = 0; nj < 2; nj++) {
+        for (int it = 0; it < 2000; it++) {
+            uint32_t in[12];
+
+            for (i = 0; i < 12; i++) {
+                in[i] = vmd_lane(seed);
+            }
+            if ((it & 7) == 0) {            /* exact cancellation */
+                for (i = 0; i < 4; i++) {
+                    in[4 + i] = in[i] ^ (it & 8 ? 0x80000000u : 0);
+                }
+            }
+            for (int op = 0; op < VMD_NOPS; op++) {
+                uint32_t cr;
+
+                for (i = 0; i < 12; i++) {
+                    buf[i] = in[i];
+                }
+                buf[12] = buf[13] = buf[14] = 0;
+                buf[15] = nj << 16;
+                cr = vmd_one(buf, op, it & 1);
+                for (i = 0; i < 12; i++) {
+                    out[i] = in[i];
+                }
+                for (i = 0; i < 4; i++) {
+                    out[12 + i] = buf[16 + i];
+                }
+                out[16] = buf[23];
+                out[17] = cr;
+                out[18] = op | nj << 8 | (it & 1) << 9;
+                out[19] = 0;
+                out += 20;
+                n++;
+            }
+        }
+    }
+    res[0x284] = n;
+
+    /* lvx, vmaddfp, stvx on an array, x4 per iteration */
+    for (i = 0; i < 64; i++) {
+        ((volatile float *)buf)[i] = 1.0f + i * 0.125f;
+    }
+    t0 = tb();
+    for (i = 0; i < BENCH_ITERS; i++) {
+        asm volatile("lvx 1,0,%0\n\tlvx 2,%1,%0\n\tlvx 3,%2,%0\n\tlvx 4,%3,%0\n\t"
+                     "vsubfp 1,1,4\n\tvsubfp 2,2,4\n\tvsubfp 3,3,4\n\t"
+                     "vaddfp 1,1,4\n\tvaddfp 2,2,4\n\tvaddfp 3,3,4\n\t"
+                     "stvx 1,0,%0\n\tstvx 2,%1,%0\n\tstvx 3,%2,%0"
+                     : : "b"(buf), "b"(16), "b"(32), "b"(48)
+                     : "v1", "v2", "v3", "v4", "memory");
+    }
+    res[0x212] = tb() - t0;
+}
+
 int main(void)
 {
     uint32_t seed = 0x2545f491;
@@ -1120,6 +1308,7 @@ int main(void)
     scalar_ldst(&seed);
     fp_diff(&seed);
     bench();
+    vmx_diff(&seed);
     res[0] = 0x564d5854; /* 'VMXT' */
     return 0;
 }
