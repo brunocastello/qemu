@@ -361,10 +361,10 @@ static inline void float_inexact_excp(CPUPPCState *env)
 
 void ppc_fprf_sync_slow(CPUPPCState *env)
 {
-    helper_compute_fprf_float64(env, env->fprf_res);
+    HELPER(compute_fprf_float64)(env, env->fprf_res);
 }
 
-void helper_fprf_sync(CPUPPCState *env)
+void HELPER(fprf_sync)(CPUPPCState *env)
 {
     ppc_fprf_sync(env);
 }
@@ -3758,11 +3758,11 @@ static inline void ff_fprf(CPUPPCState *env, uint64_t r)
         ppc_fprf_clear(env);
         env->fpscr = (env->fpscr & ~FP_FPRF) | fprf;
     } else {
-        helper_compute_fprf_float64(env, r);
+        HELPER(compute_fprf_float64)(env, r);
     }
 }
 
-uint64_t helper_fastfp_ab(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t op)
+uint64_t HELPER(fastfp_ab)(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t op)
 {
     uintptr_t ra = GETPC();
     if (likely(fastfp_ok(env))) {
@@ -3812,12 +3812,12 @@ uint64_t helper_fastfp_ab(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t op)
     default:
         div_flags_handler(env, flags, ra); break;
     }
-    helper_compute_fprf_float64(env, ret);
+    HELPER(compute_fprf_float64)(env, ret);
     do_float_check_status(env, true, ra);
     return ret;
 }
 
-uint64_t helper_fastfp_acb(CPUPPCState *env, uint64_t a, uint64_t c,
+uint64_t HELPER(fastfp_acb)(CPUPPCState *env, uint64_t a, uint64_t c,
                            uint64_t b, uint32_t op)
 {
     uintptr_t ra = GETPC();
@@ -3851,7 +3851,7 @@ uint64_t helper_fastfp_acb(CPUPPCState *env, uint64_t a, uint64_t c,
     set_float_exception_flags(0, &env->fp_status);
     uint64_t ret = single ? do_fmadds(env, a, c, b, mflags[kind], ra)
                           : do_fmadd(env, a, c, b, mflags[kind], ra);
-    helper_compute_fprf_float64(env, ret);
+    HELPER(compute_fprf_float64)(env, ret);
     do_float_check_status(env, true, ra);
     return ret;
 }
