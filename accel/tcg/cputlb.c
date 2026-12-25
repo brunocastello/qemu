@@ -585,7 +585,7 @@ void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr, MMUIdxMap idxmap)
 void tlb_flush_data_pages_by_mmuidx(CPUState *cpu, vaddr addr, vaddr npages,
                                     uint16_t idxmap)
 {
-    assert_cpu_is_self(cpu);
+    assert_cpu_is_self_or_stopped(cpu);
     addr &= TARGET_PAGE_MASK;
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
