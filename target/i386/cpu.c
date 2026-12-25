@@ -52,6 +52,7 @@
 #include "hw/core/boards.h"
 #include "hw/i386/sgx-epc.h"
 #include "system/cpu-timers.h"
+#include "exec/icount.h"
 #endif
 #include "system/qtest.h"
 #include "tcg/tcg-cpu.h"
