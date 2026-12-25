@@ -315,7 +315,7 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
 
     /* K2 I2C with the TAS3004 and CS8420, FCRs and the I2S-a cell */
     if (ns->k2) {
-        if (!AUD_register_card("k2-sound", &ns->sound.card, errp)) {
+        if (!audio_be_check(&ns->sound.audio_be, errp)) {
             return;
         }
         keywest_i2c_init(&ns->i2c, DEVICE(d), "k2-i2c", 0x1000);

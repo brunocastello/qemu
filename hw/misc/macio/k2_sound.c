@@ -229,7 +229,8 @@ static void k2_i2s_write_silence(K2SoundState *s, int avail)
     avail -= avail % fb;
     while (avail >= fb) {
         size_t chunk = MIN(avail, (int)sizeof(zeros));
-        size_t written = AUD_write(s->voice, (void *)zeros, chunk);
+        size_t written = audio_be_write(s->audio_be, s->voice,
+                                        (void *)zeros, chunk);
 
         written -= written % fb;
         avail -= written;
@@ -295,7 +296,7 @@ static void k2_i2s_audio_cb(void *opaque, int avail)
         }
         s->fifo_count -= chunk;
         k2_i2s_apply_gain(s, staging, chunk);
-        written = AUD_write(s->voice, staging, chunk);
+        written = audio_be_write(s->audio_be, s->voice, staging, chunk);
         written -= written % fb;
         avail -= written;
         if (written < (size_t)chunk) {
@@ -321,16 +322,21 @@ static void k2_i2s_tap_out(K2SoundState *s, DBDMA_io *io, int rate)
             .freq = rate,
             .nchannels = 2,
             .fmt = fb == 8 ? AUDIO_FORMAT_S32 : AUDIO_FORMAT_S16,
-            .endianness = 1,
+            .big_endian = true,
         };
 
         s->voice_rate = rate;
         s->voice_frame_bytes = fb;
         s->fifo_rptr = s->fifo_wptr = s->fifo_count = 0;
-        s->voice = AUD_open_out(&s->card, s->voice, "tas3004.out",
-                                s, k2_i2s_audio_cb, &as);
-        s->backend_size = AUD_get_buffer_size_out(s->voice);
-        AUD_set_active_out(s->voice, true);
+        if (s->audio_be) {
+            s->voice = audio_be_open_out(s->audio_be, s->voice, "tas3004.out",
+                                         s, k2_i2s_audio_cb, &as);
+        }
+        if (s->voice) {
+            s->backend_size = audio_be_get_buffer_size_out(s->audio_be,
+                                                           s->voice);
+            audio_be_set_active_out(s->audio_be, s->voice, true);
+        }
         s->prebuffering = true;
     }
 
