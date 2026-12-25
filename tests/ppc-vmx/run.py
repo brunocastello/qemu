@@ -112,7 +112,8 @@ def fpdiff(img, out, strict=False):
         if strict and native == '0':
             env['PPC_STRICT_FP'] = '1'
         q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
-                              '-bios', img, '-display', 'none',
+                              '-bios', img, '-vga', 'none',
+                              '-display', 'none',
                               '-serial', 'none', '-monitor',
                               f'unix:{sock},server=on,wait=off'],
                              stdout=subprocess.DEVNULL, env=env)
@@ -163,7 +164,8 @@ def vmxdiff(img, out):
         env = dict(os.environ, PPC_NATIVE_VMX=native, PPC_NATIVE_VMXMEM=native,
                    PPC_NATIVE_FPCVT=native)
         q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
-                              '-bios', img, '-display', 'none',
+                              '-bios', img, '-vga', 'none',
+                              '-display', 'none',
                               '-serial', 'none', '-monitor',
                               f'unix:{sock},server=on,wait=off'],
                              stdout=subprocess.DEVNULL, env=env)
@@ -214,7 +216,8 @@ def main():
         sys.exit(1 if vmxdiff(img, out) else 0)
     sock = os.path.join(out, 'mon.sock')
     q = subprocess.Popen([QEMU, '-M', 'mac99', '-cpu', '7450', '-m', '64',
-                          '-bios', img, '-display', 'none', '-serial', 'none',
+                          '-bios', img, '-vga', 'none',
+                              '-display', 'none', '-serial', 'none',
                           '-monitor', f'unix:{sock},server=on,wait=off'],
                          stdout=subprocess.DEVNULL)
     try:

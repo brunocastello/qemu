@@ -48,16 +48,6 @@ jobs:
           for f in dist/qemu-system-ppc dist/qemu-system-ppc64 dist/qemu-img dist/lib/*.dylib; do codesign -f -s - "$f"; done
           otool -L dist/qemu-system-ppc | grep -v -E "@executable_path|/usr/lib|/System" && echo "UNBUNDLED DEPS ABOVE" || echo "all deps bundled"
           tar -czf qemu-ppc-r100-macos-arm64.tgz -C dist .
-      - name: Accuracy of the inline FP and AltiVec code (bare-metal test, helpers against inline)
-        run: |
-          brew install llvm lld
-          rc=0
-          for q in dist/qemu-system-ppc dist/qemu-system-ppc64; do
-            for m in "" --vmxdiff --fpdiff; do
-              echo "== $q $m"; python3 -I tests/ppc-vmx/run.py $m "$PWD/$q" || rc=1
-            done
-          done
-          exit $rc
       - name: Smoke test (realize the R100, read host GL status, plain mac99 still starts)
         run: |
           set -x
@@ -88,3 +78,13 @@ jobs:
         with:
           name: qemu-ppc-r100-macos-arm64
           path: qemu-ppc-r100-macos-arm64.tgz
+      - name: Accuracy of the inline FP and AltiVec code (bare-metal test, helpers against inline)
+        run: |
+          brew install llvm lld
+          rc=0
+          for q in dist/qemu-system-ppc dist/qemu-system-ppc64; do
+            for m in "" --vmxdiff --fpdiff; do
+              echo "== $q $m"; python3 -I tests/ppc-vmx/run.py $m "$PWD/$q" || rc=1
+            done
+          done
+          exit $rc
