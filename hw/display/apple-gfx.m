@@ -1577,7 +1577,7 @@ static int apple_gfx_capture_suspend_state(AppleGFXState *s, Error **errp)
 static int apple_gfx_migration_notify(NotifierWithReturn *notify,
                                       MigrationEvent *e, Error **errp)
 {
-    if (e->type == MIG_EVENT_PRECOPY_SETUP) {
+    if (e->type == MIG_EVENT_SETUP) {
         AppleGFXState *s = container_of(notify, AppleGFXState, mig_notifier);
         if (s->pgdev && !runstate_check(RUN_STATE_INMIGRATE)) {
             /* Flush all GPU-resident Metal textures/glyphs into guest RAM BEFORE
