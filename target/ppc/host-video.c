@@ -582,7 +582,7 @@ static int video(PowerPCCPU *cpu, uint32_t op)
  * anything else stays the invalid instruction it is on a real Mac, so the
  * guest component's probe falls back to Apple's decoder there.
  */
-void helper_host_video(CPUPPCState *env)
+void HELPER(host_video)(CPUPPCState *env)
 {
     PowerPCCPU *cpu = env_archcpu(env);
     uint32_t op = env->gpr[3];
