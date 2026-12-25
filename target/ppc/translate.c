@@ -2673,7 +2673,7 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
  */
 static void gen_branch_lookup_and_goto_ptr(DisasContext *ctx)
 {
-    if (unlikely(ctx->singlestep_enabled) ||
+    if (unlikely(ctx->singlestep_flags) ||
         (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR)) {
         gen_lookup_and_goto_ptr(ctx);
     } else {
