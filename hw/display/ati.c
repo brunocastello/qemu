@@ -29,7 +29,7 @@
 #include "ati_int.h"
 #include "ati_regs.h"
 #include "vga-access.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "vga_regs.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
@@ -262,7 +262,7 @@ static void ati_apply_gamma_lut(ATIVGAState *s)
                        ((uint32_t)lut[2][b] << pf.bshift);
             }
         }
-        dpy_gfx_update_full(vga->con);
+        qemu_console_update_full(vga->con);
         applied = true;
     }
     s->lut_applied = applied;
@@ -283,10 +283,11 @@ static void ati_apply_gamma_lut(ATIVGAState *s)
     }
 }
 
-static void ati_vga_gfx_update(void *opaque)
+static bool ati_vga_gfx_update(void *opaque)
 {
     VGACommonState *vga = opaque;
     ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+    bool done;
 
     if (s->mode == EXT_MODE && s->mode_sig != ati_mode_signature(s)) {
         ati_vga_switch_mode(s);
@@ -312,7 +313,7 @@ static void ati_vga_gfx_update(void *opaque)
          */
         s->vga.last_width = -1;
     }
-    ati_base_ops->gfx_update(opaque);
+    done = ati_base_ops->gfx_update(opaque);
     if (ati_is_radeon(s) && s->mode == EXT_MODE && s->scan_bpp > 8) {
         ati_apply_gamma_lut(s);
     }
@@ -343,6 +344,7 @@ static void ati_vga_gfx_update(void *opaque)
             trace_ati_display_vram(v0, v1);
         }
     }
+    return done;
 }
 
 /*
@@ -409,7 +411,7 @@ static void ati_cursor_publish(ATIVGAState *s)
         !(s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
         return;
     }
-    dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
+    qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
                   s->regs.cur_hv_pos & 0xffff, ati_cursor_on_screen(s));
 }
 
@@ -468,13 +470,13 @@ static void ati_cursor_define(ATIVGAState *s)
         }
         s->cursor->hot_x = xorigin;
         s->cursor->hot_y = yorigin;
-        dpy_cursor_define(s->vga.con, s->cursor);
+        qemu_console_set_cursor(s->vga.con, s->cursor);
         return;
     }
     s->cursor->hot_x = 0;
     s->cursor->hot_y = 0;
     /* FIXME handle cur_hv_offs correctly */
-    srcoff = s->regs.cur_offset - (s->regs.cur_hv_offs >> 16) -
+    srcoff = (s->regs.cur_offset & 0x07fffff0) - (s->regs.cur_hv_offs >> 16) -
              (s->regs.cur_hv_offs & 0xffff) * 16;
     if (srcoff > s->vga.vram_size - 64 * 16) {
         return;
@@ -485,7 +487,7 @@ static void ati_cursor_define(ATIVGAState *s)
     }
     cursor_set_mono(s->cursor, s->regs.cur_color1, s->regs.cur_color0,
                     (uint8_t *)&data[64], 1, (uint8_t *)&data[0]);
-    dpy_cursor_define(s->vga.con, s->cursor);
+    qemu_console_set_cursor(s->vga.con, s->cursor);
 }
 
 /* Alternatively support guest rendered hardware cursor */
@@ -1048,6 +1050,30 @@ static uint64_t ati_mm_read_reg(void *opaque, hwaddr addr, unsigned int size)
         qemu_log_mask(LOG_GUEST_ERROR,
                       "Read from write-only register 0x%x\n", (unsigned)addr);
         break;
+    case SC_TOP:
+        val = s->regs.sc_top;
+        break;
+    case SC_LEFT:
+        val = s->regs.sc_left;
+        break;
+    case SC_BOTTOM:
+        val = s->regs.sc_bottom;
+        break;
+    case SC_RIGHT:
+        val = s->regs.sc_right;
+        break;
+    case SRC_SC_BOTTOM:
+        val = s->regs.src_sc_bottom;
+        break;
+    case SRC_SC_RIGHT:
+        val = s->regs.src_sc_right;
+        break;
+    case SC_TOP_LEFT:
+    case SC_BOTTOM_RIGHT:
+    case SRC_SC_BOTTOM_RIGHT:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "Read from write-only register 0x%x\n", (unsigned)addr);
+        break;
     case CLOCK_CNTL_INDEX:
         val = s->regfile[CLOCK_CNTL_INDEX / 4];
         break;
@@ -1222,7 +1248,7 @@ static void ati_mm_write_reg(void *opaque, hwaddr addr,
                 if (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) {
                     ati_cursor_define(s);
                 }
-                dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
+                qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
                               s->regs.cur_hv_pos & 0xffff,
                               ati_cursor_on_screen(s));
             }
@@ -1993,7 +2019,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     ati_vga_hw_ops = *ati_base_ops;
     ati_vga_hw_ops.gfx_update = ati_vga_gfx_update;
     s->vga.hw_ops = &ati_vga_hw_ops;
-    vga->con = graphic_console_init(DEVICE(s), 0, s->vga.hw_ops, vga);
+    vga->con = qemu_graphic_console_create(DEVICE(s), 0, s->vga.hw_ops, vga);
     if (s->cursor_guest_mode) {
         vga->cursor_invalidate = ati_cursor_invalidate;
         vga->cursor_draw_line = ati_cursor_draw_line;
@@ -2180,7 +2206,7 @@ static void ati_vga_exit(PCIDevice *dev)
     if (ati_is_radeon(s)) {
         ati_3d_exit(s);
     }
-    graphic_console_close(s->vga.con);
+    qemu_graphic_console_close(s->vga.con);
 }
 
 static const Property ati_vga_properties[] = {
@@ -2203,7 +2229,7 @@ static const Property ati_vga_properties[] = {
     DEFINE_EDID_PROPERTIES(ATIVGAState, i2cddc.edid_info),
 };
 
-static void ati_vga_class_init(ObjectClass *klass, void *data)
+static void ati_vga_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
@@ -2264,7 +2290,7 @@ static const TypeInfo ati_vga_info = {
     .instance_size = sizeof(ATIVGAState),
     .class_init = ati_vga_class_init,
     .instance_init = ati_vga_init,
-    .interfaces = (InterfaceInfo[]) {
+    .interfaces = (const InterfaceInfo[]) {
           { INTERFACE_CONVENTIONAL_PCI_DEVICE },
           { },
     },
