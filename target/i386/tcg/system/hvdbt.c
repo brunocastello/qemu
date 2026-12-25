@@ -915,9 +915,10 @@ static void hvdbt_prepare_step(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     unsigned instructions = 1;
 
-    hwaddr physaddr;
+    TranslateForDebugResult tres;
     if ((env->hflags & HF_CS64_MASK) &&
-        (physaddr = cpu_get_phys_page_debug(cs, env->eip & TARGET_PAGE_MASK)) != -1) {
+        cpu_translate_for_debug(cs, env->eip, &tres)) {
+        hwaddr physaddr = tres.physaddr & TARGET_PAGE_MASK;
         uint64_t off = physaddr >= HIGH_RAM ? physaddr - HIGH_RAM + hv.below_4g : physaddr;
         if ((physaddr >= HIGH_RAM || physaddr < hv.below_4g) && off < hv.ram_bytes) {
             uint64_t byte = off + (env->eip & ~TARGET_PAGE_MASK);
