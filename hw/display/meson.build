@@ -78,9 +78,8 @@ r300_shader_deps = []
 if config_all_devices.has_key('CONFIG_PPC_MAC_GPU')
   # UTM's sysroot has only the static shaderc_combined (C++, so libc++)
   shaderc = dependency('shaderc_combined', required: false, method: 'pkg-config')
-  if shaderc.found()
-    shaderc = declare_dependency(dependencies: shaderc, link_args:
-                                 host_os == 'darwin' ? ['-lc++'] : ['-lstdc++'])
+  if host_os == 'darwin' and shaderc.found()
+    shaderc = declare_dependency(dependencies: shaderc, link_args: ['-lc++'])
   else
     shaderc = dependency('shaderc', required: true, method: 'pkg-config')
   endif
