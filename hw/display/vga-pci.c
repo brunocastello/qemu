@@ -905,7 +905,7 @@ static void pvmac_mouse_set(PCIVGAState *d)
                    (d->pvmac.cur_ctrl & PVMAC_CUR_CTRL_VISIBLE);
 
     trace_vga_pvmac_cursor_pos(x, y, visible);
-    dpy_mouse_set(d->vga.con, x, y, visible);
+    qemu_console_set_mouse(d->vga.con, x, y, visible);
 }
 
 /*
@@ -946,7 +946,7 @@ static void pvmac_cursor_define(PCIVGAState *d)
     d->pvmac.cur_defined = true;
     d->pvmac.status = 0;
     trace_vga_pvmac_cursor_define(size, hot_x, hot_y);
-    dpy_cursor_define(d->vga.con, c);
+    qemu_console_set_cursor(d->vga.con, c);
     cursor_unref(c);
     pvmac_mouse_set(d);
 }
