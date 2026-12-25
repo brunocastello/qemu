@@ -111,4 +111,8 @@ TCGOp *tcg_op_insert_before(TCGContext *s, TCGOp *op,
 TCGOp *tcg_op_insert_after(TCGContext *s, TCGOp *op,
                            TCGOpcode opc, unsigned nargs);
 
+extern FCvt32to64Ref tcg_fcvt_to64_ref;
+extern FCvt64to32Ref tcg_fcvt_to32_ref;
+extern VFParithRef tcg_vfparith_ref;
+
 #endif /* TCG_INTERNAL_H */

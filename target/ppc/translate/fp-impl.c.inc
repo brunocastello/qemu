@@ -105,6 +105,38 @@ static bool native_fp_on(void)
 #endif
 }
 
+/*
+ * AltiVec floating point, 16-byte AltiVec loads and stores, and the
+ * conversions of lfs and stfs on the host's vector unit.  PPC_NATIVE_VMX=0,
+ * PPC_NATIVE_VMXMEM=0 and PPC_NATIVE_FPCVT=0 keep the helpers and the i128
+ * accesses (for A/B tests); PPC_STRICT_FP=1 keeps the helpers too.
+ */
+static bool native_vmx_on, native_vmxint_on, native_fcvt_on;
+
+static bool native_env(const char *name, bool dflt)
+{
+    const char *e = getenv(name);
+
+    return e && *e ? *e != '0' : dflt;
+}
+
+static void native_vmx_init(void)
+{
+    bool strict = native_env("PPC_STRICT_FP", false);
+
+    native_vmx_on = !strict && tcg_can_emit_vfparith() &&
+                    native_env("PPC_NATIVE_VMX", true);
+    if (native_vmx_on) {
+        tcg_set_vfparith_ref(ppc_vfparith_ref);
+    }
+    native_fcvt_on = !strict && tcg_can_emit_fcvt() &&
+                     native_env("PPC_NATIVE_FPCVT", true);
+    if (native_fcvt_on) {
+        tcg_set_fcvt_ref(helper_todouble, helper_tosingle);
+    }
+    native_vmxint_on = native_env("PPC_NATIVE_VMXMEM", true);
+}
+
 static bool native_fp(DisasContext *ctx)
 {
     /*
@@ -1459,7 +1491,27 @@ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
     gen_set_access_type(ctx, ACCESS_FLOAT);
     t0 = tcg_temp_new_i64();
     ea = do_ea_calc(ctx, ra, displ);
-    if (store) {
+    if (single && native_fcvt_on) {
+        TCGv_i32 w = tcg_temp_new_i32();
+        TCGv_vec v;
+
+        if (store) {
+            v = tcg_temp_new_vec(TCG_TYPE_V64);
+            tcg_gen_ld_vec(v, tcg_env, fpr_offset(rt));
+            tcg_gen_f64to32_vec(w, v);
+            tcg_gen_qemu_st_i32(w, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
+        } else {
+            v = tcg_temp_new_vec(TCG_TYPE_V64);
+            tcg_gen_qemu_ld_i32(w, ea, ctx->mem_idx, DEF_MEMOP(MO_UL));
+            tcg_gen_f32to64_vec(v, w);
+            tcg_gen_st_vec(v, tcg_env, fpr_offset(rt));
+            if (ctx->insns_flags2 & PPC2_VSX) {
+                /* as set_fpr(); without VSX nothing else writes doubleword 1 */
+                tcg_gen_st_i64(tcg_constant_i64(0), tcg_env,
+                               vsr64_offset(rt, false));
+            }
+        }
+    } else if (store) {
         get_fpr(t0, rt);
         if (single) {
             gen_qemu_st32fs(ctx, t0, ea);
