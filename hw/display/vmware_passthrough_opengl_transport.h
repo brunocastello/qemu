@@ -1,6 +1,6 @@
-/* Local/private PassthroughOpenGL experiment, not an upstream contribution.
- * Keep native socket comparison and the in-process interpreter behind the
- * same partial/vector I/O contract. Explicit memory-mode failure NEVER falls
+/* VirtualIntelMac PassthroughOpenGL transport (nfzerox, MIT): loads the host
+ * GL executor in-process and drives it with the same partial/vector I/O
+ * contract as its socket transport. Explicit memory-mode failure NEVER falls
  * back to a second renderer. Each stream is retained across unlocked waits;
  * shutdown wakes it, and the existing token/epoch owner later closes it.
  */
