@@ -76,7 +76,7 @@ static const uint8_t hid_usage_keys[0x100] = {
 
 bool hid_has_events(HIDState *hs)
 {
-    return hs->n > 0 || hs->idle_pending;
+    return hs->n > 0 || hs->idle_pending || hs->tip_leaving;
 }
 
 static void hid_idle_timer(void *opaque)
@@ -387,36 +387,45 @@ void hid_pointer_activate(HIDState *hs)
 /*
  * Mac OS X announces a tablet (a proximity event with its device ID) only
  * when In Range changes, and Photoshop ignores the tablet data of a device
- * it has not seen come into proximity since it started. So now and then the
- * pen is reported out of range once, at the place of the event at the head
- * of the queue, which follows in range.
+ * it has not seen come into proximity since it started. So the pen has to
+ * leave the range and come back now and then. Doing that before each press
+ * makes the guest handle a proximity event just as the stroke starts, which
+ * delays the paint; and a pen left hovering makes Photoshop take the strokes
+ * of another mouse for the pen's, without pressure.
  *
- * As a real pen does, this normally happens while the pointer moves in the
- * air: before a press it would delay the stroke by a report and make the
- * guest handle a proximity event just as the stroke starts. A press only
- * needs it if the pointer has not moved since the last time was long ago.
+ * So do as a real pen: after a rest in the air it goes out of range, and it
+ * comes back with the next report, normally a move on the way to the stroke.
  */
-#define TIP_APPROACH_PERIOD_NS (5 * NANOSECONDS_PER_SECOND)
+#define TIP_REST_NS NANOSECONDS_PER_SECOND
 
-static bool hid_tip_approach_due(HIDState *hs, HIDPointerEvent *e, int len)
+static void hid_tip_timer(void *opaque)
 {
-    if (hs->kind != HID_TABLET || !hs->tip_pressure || !hs->n ||
-        len <= 6 + hs->extra_controls || hs->tip_down || hs->tip_approach) {
-        return false;
+    HIDState *hs = opaque;
+
+    if (!hs->n && !hs->tip_away) {
+        hs->tip_leaving = true;
+        hs->event(hs);
     }
-    /* not in the middle of a drag with another button */
-    if (e->buttons_state && !(e->buttons_state & 0x01)) {
-        return false;
+}
+
+static void hid_tip_rearm(HIDState *hs, int32_t buttons_state)
+{
+    if (!hs->tip_timer) {
+        hs->tip_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hid_tip_timer, hs);
     }
-    return !hs->tip_approach_ns ||
-           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - hs->tip_approach_ns >=
-           TIP_APPROACH_PERIOD_NS;
+    if (buttons_state) {
+        timer_del(hs->tip_timer);
+    } else {
+        timer_mod(hs->tip_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TIP_REST_NS);
+    }
 }
 
 int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 {
     int dx, dy, dz, horizontal, l;
     int index;
+    bool had_event = hs->n;
     HIDPointerEvent *e;
 
     hs->idle_pending = false;
@@ -427,23 +436,6 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
        movements will all be zero.  */
     index = (hs->n ? hs->head : hs->head - 1);
     e = &hs->ptr.queue[index & QUEUE_MASK];
-
-    if (hid_tip_approach_due(hs, e, len)) {
-        hs->tip_approach = true;
-        hs->tip_approach_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        l = 0;
-        buf[l++] = e->buttons_state & ~0x01;
-        buf[l++] = e->xdx & 0xff;
-        buf[l++] = e->xdx >> 8;
-        buf[l++] = e->ydy & 0xff;
-        buf[l++] = e->ydy >> 8;
-        buf[l++] = 0;
-        if (hs->extra_controls) {
-            buf[l++] = 0;
-        }
-        buf[l++] = 0;                       /* out of range, no tip */
-        return l;
-    }
 
     if (hs->kind == HID_MOUSE) {
         dx = int_clamp(e->xdx, -127, 127);
@@ -515,8 +507,14 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         if (hs->tip_pressure && len > l) {
             /* bit 0: in range, bit 1: tip pressure (left button) */
             hs->tip_down = e->buttons_state & 0x01;
-            hs->tip_approach = false;
-            buf[l++] = 0x01 | (hs->tip_down ? 0x02 : 0);
+            /* motion that came in the meantime keeps the pen in range */
+            hs->tip_away = !had_event && !e->buttons_state &&
+                           (hs->tip_leaving || hs->tip_away);
+            hs->tip_leaving = false;
+            buf[l++] = (hs->tip_away ? 0 : 0x01) | (hs->tip_down ? 0x02 : 0);
+            if (had_event) {
+                hid_tip_rearm(hs, e->buttons_state);
+            }
         }
         break;
 
@@ -587,8 +585,11 @@ void hid_reset(HIDState *hs)
         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
         memset(hs->ptr.horizontal, 0, sizeof(hs->ptr.horizontal));
         hs->tip_down = false;
-        hs->tip_approach = false;
-        hs->tip_approach_ns = 0;
+        hs->tip_away = false;
+        hs->tip_leaving = false;
+        if (hs->tip_timer) {
+            timer_del(hs->tip_timer);
+        }
         break;
     }
     hs->head = 0;
@@ -603,6 +604,8 @@ void hid_free(HIDState *hs)
 {
     qemu_input_handler_unregister(hs->s);
     hid_del_idle_timer(hs);
+    timer_free(hs->tip_timer);
+    hs->tip_timer = NULL;
 }
 
 static const QemuInputHandler hid_keyboard_handler = {

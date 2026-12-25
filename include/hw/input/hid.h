@@ -58,13 +58,15 @@ struct HIDState {
     /*
      * Tablets only: the report ends with Digitizer In Range and Tip Pressure
      * bits; the tip is down while the left button is. tip_down is the tip
-     * state last reported, tip_approach is set while the pen, reported out
-     * of range, has yet to come back, and tip_approach_ns is when that was.
+     * state last reported. Like a pen that is put aside, it leaves the range
+     * when it rests: tip_away is set once that was reported, tip_leaving while
+     * it is due, and tip_timer measures the rest.
      */
     bool tip_pressure;
     bool tip_down;
-    bool tip_approach;
-    int64_t tip_approach_ns;
+    bool tip_away;
+    bool tip_leaving;
+    QEMUTimer *tip_timer;
     /*
      * Tablets only (VirtualIntelMac's tablet): five buttons (side and extra)
      * and a horizontal wheel, HID Consumer AC Pan, after the vertical one.
