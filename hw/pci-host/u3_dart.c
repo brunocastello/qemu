@@ -13,7 +13,7 @@
 #include "qemu/module.h"
 #include "hw/pci-host/u3_dart.h"
 #include "migration/vmstate.h"
-#include "exec/address-spaces.h"
+#include "system/address-spaces.h"
 #include "trace.h"
 
 #define DART_CNTL               0x00
@@ -176,7 +176,7 @@ static const VMStateDescription vmstate_u3_dart = {
     }
 };
 
-static void u3_dart_class_init(ObjectClass *oc, void *data)
+static void u3_dart_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
@@ -184,7 +184,7 @@ static void u3_dart_class_init(ObjectClass *oc, void *data)
     dc->vmsd = &vmstate_u3_dart;
 }
 
-static void u3_dart_iommu_class_init(ObjectClass *oc, void *data)
+static void u3_dart_iommu_class_init(ObjectClass *oc, const void *data)
 {
     IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
 

@@ -35,11 +35,11 @@
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
-#include "hw/usb.h"
+#include "hw/usb/usb.h"
 #include "hw/usb/desc.h"
 #include "hw/usb/hid.h"
-#include "hw/qdev-properties.h"
-#include "hw/qdev-properties-system.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "io/channel-socket.h"
 #include "chardev/char-fe.h"
 #include "qom/object.h"
@@ -448,7 +448,7 @@ static const Property pad_properties[] = {
     DEFINE_PROP_UINT8("usage", PowerEmuPad, usage, 0x04),
 };
 
-static void pad_class_init(ObjectClass *klass, void *data)
+static void pad_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);

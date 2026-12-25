@@ -120,7 +120,7 @@ static const VMStateDescription vmstate_tas3004 = {
     }
 };
 
-static void tas3004_class_init(ObjectClass *oc, void *data)
+static void tas3004_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);

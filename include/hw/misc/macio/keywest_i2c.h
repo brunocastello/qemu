@@ -8,7 +8,7 @@
 #define HW_MISC_MACIO_KEYWEST_I2C_H
 
 #include "hw/i2c/i2c.h"
-#include "exec/memory.h"
+#include "system/memory.h"
 #include "qemu/timer.h"
 
 #define KW_I2C_REG_MODE             0x00

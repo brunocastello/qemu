@@ -100,7 +100,7 @@ static const VMStateDescription vmstate_cs8420 = {
     }
 };
 
-static void cs8420_class_init(ObjectClass *oc, void *data)
+static void cs8420_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
