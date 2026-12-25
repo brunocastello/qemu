@@ -73,8 +73,24 @@ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
 
 system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
 
-system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
-system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [files('apple-gfx.m', 'apple-gfx-mmio.m')])
+# VirtualIntelMac's in-process bridge for Intel guests (4 KiB pages on a 16 KiB host)
+pvg_common = files('apple-gfx.m')
+if host_os == 'darwin' and host_arch == 'aarch64' and pvg.found()
+  apple_gfx_arm64_bridge_lib = static_library(
+    'apple_gfx_arm64_bridge',
+    files('apple-gfx-arm64-bridge.mm'),
+    implicit_include_directories: false,
+    include_directories: include_directories('.'),
+    objcpp_args: ['-Wno-deprecated-declarations'],
+    dependencies: [pvg],
+  )
+  pvg_common += files('apple-gfx-legacy-shadow.m', 'apple-gfx-host-air-repair.m')
+  pvg_bridge = declare_dependency(link_with: apple_gfx_arm64_bridge_lib, link_args: ['-lc++'])
+else
+  pvg_bridge = []
+endif
+system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [pvg_common, files('apple-gfx-pci.m'), pvg_bridge])
+system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [pvg_common, files('apple-gfx-mmio.m'), pvg_bridge])
 
 if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
   virtio_gpu_ss = ss.source_set()

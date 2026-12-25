@@ -87,6 +87,10 @@ if host_os == 'darwin' and \
    add_languages('objc', required: true, native: false)
   all_languages += ['objc']
   objc = meson.get_compiler('objc')
+  if host_machine.cpu_family() == 'aarch64' and add_languages('objcpp', required: true, native: false)
+    all_languages += ['objcpp']
+    objcpp = meson.get_compiler('objcpp')
+  endif
 endif
 
 have_rust = add_languages('rust', native: false,
@@ -857,12 +861,19 @@ if get_option('hvdbt_engine') != ''
   hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
   hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
   hvdbt = declare_dependency(
-    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include'],
+    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include',
+                   # VirtualIntelMac's hardware video sources (target/i386/tcg/system/vim-video-hc.c)
+                   '-I' + get_option('hvdbt_engine') / '../PassthroughVideo'],
     link_args: [hvdbt_library, '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
                 '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
                 '-Wl,-rpath,/usr/lib/swift',
-                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+                '-framework', 'Foundation', '-framework', 'Hypervisor',
+                '-framework', 'VideoToolbox', '-framework', 'CoreMedia',
+                '-framework', 'CoreVideo', '-framework', 'IOSurface',
+                '-framework', 'CoreFoundation'])
   hvdbt_link_depends = files(hvdbt_library)
+  # target/i386/tcg/misc_helper.c forwards the video CPUID leaf to vim-video-hc.c
+  add_project_arguments('-DVIM_VIDEO_HC', language: ['c', 'objc'])
 endif
 midl = not_found
 widl = not_found
@@ -885,7 +896,11 @@ elif host_os == 'darwin'
   iokit = dependency('appleframeworks', modules: 'IOKit', required: false)
   iosurface = dependency('appleframeworks', modules: 'IOSurface', required: false)
   host_dsosuf = '.dylib'
-  pvg = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal', 'Foundation', 'CoreGraphics'],
+  # On Apple silicon ParavirtualizedGraphics is opened at run time: the host's own, or the
+  # donor that still speaks the Intel guest protocol. Linking it would load both.
+  pvg = dependency('appleframeworks',
+                   modules: (host_arch == 'aarch64' ? [] : ['ParavirtualizedGraphics']) +
+                            ['Metal', 'IOSurface', 'Foundation', 'CoreGraphics'],
                    required: get_option('pvg'))
   metal = dependency('appleframeworks', modules: 'Metal', required: false)
   quartzcore = dependency('appleframeworks', modules: ['OpenGL', 'QuartzCore'], required: false)
@@ -3446,7 +3461,7 @@ foreach target : target_dirs
     # PVG is not cross-architecture.  Use accelerator_targets as a proxy to
     # figure out which target can support PVG on this host
     # VirtualIntelMac: x86_64 guests on an Apple silicon host reach the Intel
-    # PVG protocol through an out-of-process x86_64 helper (apple-gfx-helper).
+    # PVG protocol through its in-process bridge (apple-gfx-arm64-bridge.mm).
     if pvg.found() and (target == 'x86_64-softmmu' or target in accelerator_targets.get('CONFIG_HVF', []))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
