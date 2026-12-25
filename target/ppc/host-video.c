@@ -18,13 +18,14 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "system/physmem.h"
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "cpu.h"
 #include "internal.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/getpc.h"
-#include "hw/boards.h"
+#include "hw/core/boards.h"
 #include "host-video.h"
 
 /* ---- sessions (Ptolemy src/video_guest.c) ---- */
@@ -479,7 +480,7 @@ static void guest_read(uint32_t ea, void *b, uint32_t n,
     while (n) {
         uint32_t k = MIN(4096 - (ea & 4095), n);
 
-        cpu_physical_memory_read(physical[i++], b, k);
+        physical_memory_read(physical[i++], b, k);
         b = (uint8_t *)b + k;
         ea += k;
         n -= k;
@@ -520,7 +521,7 @@ static int video_write(void *o, const uint8_t *rows, uint32_t stride,
             hwaddr page = physical[(ea >> 12) - (t->ea >> 12)] & ~4095ull;
 
             k = MIN(4096 - (ea & 4095), left);
-            cpu_physical_memory_write(page | (ea & 4095), from, k);
+            physical_memory_write(page | (ea & 4095), from, k);
         }
     }
     return PTA_OK;

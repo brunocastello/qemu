@@ -7,7 +7,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "hw/irq.h"
+#include "hw/core/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/misc/macio/keywest_i2c.h"
 #include "migration/vmstate.h"
@@ -469,7 +469,7 @@ static const VMStateDescription vmstate_pulsar = {
     }
 };
 
-static void pulsar_class_init(ObjectClass *oc, void *data)
+static void pulsar_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);

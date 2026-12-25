@@ -8,8 +8,8 @@
 #define HW_PCI_HOST_U3_DART_H
 
 #include "hw/pci/pci.h"
-#include "hw/sysbus.h"
-#include "exec/memory.h"
+#include "hw/core/sysbus.h"
+#include "system/memory.h"
 
 #define U3_DART_BASE        0xf8033000
 #define U3_DART_SIZE        0x7000

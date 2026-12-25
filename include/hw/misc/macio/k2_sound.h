@@ -10,7 +10,7 @@
 #include "hw/i2c/i2c.h"
 #include "audio/audio.h"
 #include "qemu/timer.h"
-#include "exec/memory.h"
+#include "system/memory.h"
 
 /* FCR10..FCR6 at 0x24..0x34, FCR0..FCR5 at 0x38..0x4c */
 #define K2_FCR_BASE                 0x24

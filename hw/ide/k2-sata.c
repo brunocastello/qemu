@@ -11,7 +11,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "hw/irq.h"
+#include "hw/core/irq.h"
 #include "hw/pci/pci.h"
 #include "hw/ide/k2-sata.h"
 #include "migration/vmstate.h"
@@ -368,7 +368,7 @@ static const VMStateDescription vmstate_k2_sata = {
     }
 };
 
-static void k2_sata_class_init(ObjectClass *oc, void *data)
+static void k2_sata_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
