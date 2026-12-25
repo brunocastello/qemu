@@ -9,71 +9,45 @@
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
  *
- * tpm_crb is a device for TPM 2.0 Command Response Buffer (CRB) Interface
- * as defined in TCG PC Client Platform TPM Profile (PTP) Specification
- * Family “2.0” Level 00 Revision 01.03 v22
+ * The part of tpm_crb and tpm_crb_sysbus that does not depend on how the
+ * registers are mapped
  */
 #ifndef TPM_TPM_CRB_H
 #define TPM_TPM_CRB_H
 
-#include "exec/memory.h"
 #include "hw/acpi/tpm.h"
+#include "system/memory.h"
 #include "system/tpm_backend.h"
-#include "tpm_ppi.h"
 
 #define CRB_CTRL_CMD_SIZE (TPM_CRB_ADDR_SIZE - A_CRB_DATA_BUFFER)
 
 typedef struct TPMCRBState {
     TPMBackend *tpmbe;
     TPMBackendCmd cmd;
-    MemoryRegion mmio;
-
     size_t be_buffer_size;
 
-    bool ppi_enabled;
-    TPMPPI ppi;
+    /* TPM_CRB_R_MAX registers */
+    uint32_t *regs;
+    /* where the command buffer of CRB_CTRL_CMD_SIZE bytes is */
+    MemoryRegion *cmdmem;
+    hwaddr cmdmem_offset;
+
+    GByteArray *command_buffer;
+    GByteArray *response_buffer;
+    uint32_t response_offset;
+
+    bool cap_chunk;
 } TPMCRBState;
 
-#define CRB_INTF_TYPE_CRB_ACTIVE 0b1
-#define CRB_INTF_VERSION_CRB 0b1
-#define CRB_INTF_CAP_LOCALITY_0_ONLY 0b0
-#define CRB_INTF_CAP_IDLE_FAST 0b0
-#define CRB_INTF_CAP_XFER_SIZE_64 0b11
-#define CRB_INTF_CAP_FIFO_NOT_SUPPORTED 0b0
-#define CRB_INTF_CAP_CRB_SUPPORTED 0b1
-#define CRB_INTF_IF_SELECTOR_CRB 0b1
-
-enum crb_loc_ctrl {
-    CRB_LOC_CTRL_REQUEST_ACCESS = BIT(0),
-    CRB_LOC_CTRL_RELINQUISH = BIT(1),
-    CRB_LOC_CTRL_SEIZE = BIT(2),
-    CRB_LOC_CTRL_RESET_ESTABLISHMENT_BIT = BIT(3),
-};
-
-enum crb_ctrl_req {
-    CRB_CTRL_REQ_CMD_READY = BIT(0),
-    CRB_CTRL_REQ_GO_IDLE = BIT(1),
-};
-
-enum crb_start {
-    CRB_START_INVOKE = BIT(0),
-};
-
-enum crb_cancel {
-    CRB_CANCEL_INVOKE = BIT(0),
-};
-
-#define TPM_CRB_NO_LOCALITY 0xff
-
-void tpm_crb_request_completed(TPMCRBState *s, int ret);
-enum TPMVersion tpm_crb_get_version(TPMCRBState *s);
-int tpm_crb_pre_save(TPMCRBState *s);
-void tpm_crb_reset(TPMCRBState *s, uint64_t baseaddr);
-void tpm_crb_init_memory(Object *obj, TPMCRBState *s, Error **errp);
-void tpm_crb_mem_save(TPMCRBState *s, uint32_t *saved_regs, void *saved_cmdmem);
-void tpm_crb_mem_load(TPMCRBState *s, const uint32_t *saved_regs,
-                      const void *saved_cmdmem);
-void tpm_crb_build_aml(TPMIf *ti, Aml *scope, uint32_t baseaddr, uint32_t size,
-                       bool build_ppi);
+void tpm_crb_init(TPMCRBState *s, uint32_t *regs, MemoryRegion *cmdmem,
+                  hwaddr cmdmem_offset);
+void tpm_crb_uninit(TPMCRBState *s);
+void tpm_crb_reg_write(TPMCRBState *s, hwaddr addr, uint64_t val,
+                       unsigned size);
+void tpm_crb_complete(TPMCRBState *s, int ret);
+/* @baseaddr: guest physical address of the registers */
+void tpm_crb_reset_regs(TPMCRBState *s, uint64_t baseaddr);
+bool tpm_crb_chunk_pending(TPMCRBState *s);
+bool tpm_crb_chunk_check(TPMCRBState *s, Error **errp);
 
 #endif /* TPM_TPM_CRB_H */

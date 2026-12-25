@@ -37,9 +37,9 @@
 #include "qemu/rcu.h"
 #include "qemu/main-loop.h"
 #include "hw/pci/pci_device.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
-#include "exec/address-spaces.h"
+#include "system/address-spaces.h"
 #include "hw/display/ppc_mac_gpu.h"
 #include "ppc_mac_gpu_3d_regs.h"
 #include "ppc_mac_gpu_renderer.h"
@@ -1772,7 +1772,7 @@ static void ppc_mac_gpu_present_done(void *arg, uint32_t seq)
     PPCMacGPUState *s = arg;
 
     (void)seq;
-    dpy_refresh_soon(s->con);
+    qemu_console_refresh_soon(s->con);
 }
 
 /*
@@ -1789,7 +1789,7 @@ static void ppc_mac_gpu_frame_kick_cb(void *opaque)
 {
     PPCMacGPUState *s = opaque;
 
-    dpy_refresh_soon(s->con);
+    qemu_console_refresh_soon(s->con);
 }
 
 static void ppc_mac_gpu_frame_ready(PPCMacGPUState *s)
@@ -1805,7 +1805,7 @@ static void ppc_mac_gpu_frame_ready(PPCMacGPUState *s)
     timer_mod(&s->frame_kick_timer, MAX(now, due));
 }
 
-static void ppc_mac_gpu_display_update(void *opaque)
+static bool ppc_mac_gpu_display_update(void *opaque)
 {
     PPCMacGPUState *s = opaque;
 
@@ -1871,7 +1871,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
                 r200_rate.co_defers++;
                 s->renderer->submit_r200(s->renderer_opaque,
                                          ppc_mac_gpu_present_done, s);
-                return;
+                return true;
             }
             r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
         }
@@ -1894,7 +1894,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
                     s->disp.width, s->disp.height);
             zero_count++;
         }
-        return;
+        return true;
     }
 
     vram_ptr = memory_region_get_ram_ptr(&s->vram);
@@ -1965,7 +1965,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
             s->display_invalid = false;
             DisplaySurface *ds = qemu_create_displaysurface_from(
                 width, height, PIXMAN_x8r8g8b8, width * 4, s->shadow_buf);
-            dpy_gfx_replace_surface(s->con, ds);
+            qemu_console_set_surface(s->con, ds);
         }
         bool is565 = s->disp.bpp == 16;
         if ((uint64_t)s->disp.offset + (uint64_t)stride * height <= s->vram_size) {
@@ -1987,8 +1987,8 @@ static void ppc_mac_gpu_display_update(void *opaque)
                 }
             }
         }
-        dpy_gfx_update_full(s->con);
-        return;
+        qemu_console_update_full(s->con);
+        return true;
     }
 
     /* 8bpp and other non-32bpp modes */
@@ -2005,10 +2005,10 @@ static void ppc_mac_gpu_display_update(void *opaque)
             DisplaySurface *ds = qemu_create_displaysurface_from(
                 width, height, s->disp.format, stride,
                 vram_ptr + s->disp.offset);
-            dpy_gfx_replace_surface(s->con, ds);
+            qemu_console_set_surface(s->con, ds);
         }
-        dpy_gfx_update_full(s->con);
-        return;
+        qemu_console_update_full(s->con);
+        return true;
     }
 
     /*
@@ -2126,7 +2126,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
      * the texture upload swizzles it (ui/console-gl.c), so no CPU copy.
      * gl-zero-copy=off keeps the byte-swapped shadow copy.
      */
-    bool zero_copy = s->gl_zero_copy && console_has_gl(s->con) &&
+    bool zero_copy = s->gl_zero_copy && qemu_console_has_gl(s->con) &&
                      s->disp.offset + frame_size <= s->vram_size;
     uint8_t *surface_src = zero_copy ? vram_ptr + s->disp.offset
                                      : (uint8_t *)s->shadow_buf;
@@ -2157,7 +2157,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
             zero_copy ? PIXMAN_BE_x8r8g8b8 : PIXMAN_x8r8g8b8,
             stride,
             surface_src);
-        dpy_gfx_replace_surface(s->con, ds);
+        qemu_console_set_surface(s->con, ds);
     } else {
         s->display_invalid = false;
     }
@@ -2294,7 +2294,7 @@ static void ppc_mac_gpu_display_update(void *opaque)
         snap = NULL;
         if (lo < 0) {
             r200_rate.co_skips++;
-            return;                 /* nothing was written: nothing to show */
+            return true;                 /* nothing was written: nothing to show */
         }
         y0 = lo;
         y1 = hi;
@@ -2322,10 +2322,11 @@ static void ppc_mac_gpu_display_update(void *opaque)
     s->scanout_defers = 0;
 
     if (y0 == 0 && y1 == (int)height) {
-        dpy_gfx_update_full(s->con);
+        qemu_console_update_full(s->con);
     } else {
-        dpy_gfx_update(s->con, 0, y0, width, y1 - y0);
+        qemu_console_update(s->con, 0, y0, width, y1 - y0);
     }
+    return true;
 }
 
 static const GraphicHwOps ppc_mac_gpu_gfx_ops = {
@@ -10847,7 +10848,7 @@ static void ppc_mac_gpu_hwc_define(PPCMacGPUState *s)
     c->hot_x = MIN(s->hwc_hot_x, s->hwc_w - 1);
     c->hot_y = MIN(s->hwc_hot_y, s->hwc_h - 1);
     memcpy(c->data, s->hwc_pix, s->hwc_w * s->hwc_h * 4);
-    dpy_cursor_define(s->con, c);
+    qemu_console_set_cursor(s->con, c);
     cursor_unref(c);
 }
 
@@ -10856,7 +10857,7 @@ static void ppc_mac_gpu_hwc_move(PPCMacGPUState *s)
     if (!s->con) {
         return;
     }
-    dpy_mouse_set(s->con,
+    qemu_console_set_mouse(s->con,
                   s->hwc_x + (int32_t)MIN(s->hwc_hot_x, MAX(s->hwc_w, 1) - 1),
                   s->hwc_y + (int32_t)MIN(s->hwc_hot_y, MAX(s->hwc_h, 1) - 1),
                   s->hwc_visible);
@@ -12253,7 +12254,7 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
                 int64_t now = g_get_monotonic_time();
                 if (now - s->last_flip_kick >= 8000) {
                     s->last_flip_kick = now;
-                    dpy_refresh_soon(s->con);
+                    qemu_console_refresh_soon(s->con);
                 }
             }
         }
@@ -13684,7 +13685,7 @@ static void ppc_mac_gpu_reset(DeviceState *dev)
     s->regs.regs_3d[R200_3D_IDX(0x3230)] = 0xFFFFFFFFu;  /* DEPTHCLEARVALUE */
     s->hwc_visible = false;
     if (s->con) {
-        dpy_mouse_set(s->con, 0, 0, false);
+        qemu_console_set_mouse(s->con, 0, 0, false);
     }
 
     /* Initialize register defaults.
@@ -13844,7 +13845,7 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
     }
 
     /* Create graphics console */
-    s->con = graphic_console_init(DEVICE(dev), 0,
+    s->con = qemu_graphic_console_create(DEVICE(dev), 0,
                                   &ppc_mac_gpu_gfx_ops, s);
 
     /*
@@ -14361,7 +14362,7 @@ static void ppc_mac_gpu_exit(PCIDevice *dev)
     g_free(s->draw_idx);
     s->draw_idx = NULL;
     s->draw_idx_cap = 0;
-    graphic_console_close(s->con);
+    qemu_graphic_console_close(s->con);
 }
 
 /* ========================================================================
@@ -14519,7 +14520,7 @@ static int ppc_mac_gpu_post_load(void *opaque, int version_id)
      */
     s->hwc_announce = true;
     if (s->con) {
-        dpy_gfx_update_full(s->con);
+        qemu_console_update_full(s->con);
     }
     return 0;
 }
@@ -14643,7 +14644,7 @@ static const VMStateDescription vmstate_ppc_mac_gpu = {
     }
 };
 
-static void ppc_mac_gpu_class_init(ObjectClass *klass, void *data)
+static void ppc_mac_gpu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
@@ -14671,7 +14672,7 @@ static void ppc_mac_gpu_class_init(ObjectClass *klass, void *data)
  * PCI identity is what makes Tiger's ATIRadeon9700.kext (IOPCIMatch
  * 0x4E441002) and its GL driver take the card.
  */
-static void ati_radeon_9700_class_init(ObjectClass *klass, void *data)
+static void ati_radeon_9700_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
@@ -14693,7 +14694,7 @@ static const TypeInfo ati_radeon_9700_type_info = {
  * model as the RV280 device, with the PCI ID Jaguar's ATIRadeon8500.kext
  * (and its GL driver) match.
  */
-static void ati_radeon_9000_class_init(ObjectClass *klass, void *data)
+static void ati_radeon_9000_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
