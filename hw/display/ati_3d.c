@@ -33,7 +33,7 @@
 #include "qemu/error-report.h"
 #include "qemu/bswap.h"
 #include "qemu/bitmap.h"
-#include "exec/memory.h"
+#include "system/memory.h"
 #include "ati_int.h"
 #include "ati_regs.h"
 #include "ati_3d.h"
