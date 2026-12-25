@@ -1050,30 +1050,6 @@ static uint64_t ati_mm_read_reg(void *opaque, hwaddr addr, unsigned int size)
         qemu_log_mask(LOG_GUEST_ERROR,
                       "Read from write-only register 0x%x\n", (unsigned)addr);
         break;
-    case SC_TOP:
-        val = s->regs.sc_top;
-        break;
-    case SC_LEFT:
-        val = s->regs.sc_left;
-        break;
-    case SC_BOTTOM:
-        val = s->regs.sc_bottom;
-        break;
-    case SC_RIGHT:
-        val = s->regs.sc_right;
-        break;
-    case SRC_SC_BOTTOM:
-        val = s->regs.src_sc_bottom;
-        break;
-    case SRC_SC_RIGHT:
-        val = s->regs.src_sc_right;
-        break;
-    case SC_TOP_LEFT:
-    case SC_BOTTOM_RIGHT:
-    case SRC_SC_BOTTOM_RIGHT:
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "Read from write-only register 0x%x\n", (unsigned)addr);
-        break;
     case CLOCK_CNTL_INDEX:
         val = s->regfile[CLOCK_CNTL_INDEX / 4];
         break;
