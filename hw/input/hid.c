@@ -209,6 +209,15 @@ static void hid_pointer_sync(DeviceState *dev)
         if (curr->buttons_state == prev->buttons_state) {
             event_compression = true;
         }
+        /*
+         * A pen stroke starts and ends where the button changed: motion that
+         * follows must not move a change the guest has not read yet.
+         */
+        if (hs->tip_pressure &&
+            hs->ptr.queue[(hs->head + hs->n - 2) & QUEUE_MASK].buttons_state !=
+            prev->buttons_state) {
+            event_compression = false;
+        }
     }
 
     if (event_compression) {
@@ -375,6 +384,35 @@ void hid_pointer_activate(HIDState *hs)
     }
 }
 
+/*
+ * Mac OS X announces a tablet (a proximity event with its device ID) only
+ * when In Range changes, and Photoshop ignores the tablet data of a device
+ * it has not seen come into proximity since it started. So now and then the
+ * pen is reported out of range once, at the place of the event at the head
+ * of the queue, which follows in range.
+ *
+ * As a real pen does, this normally happens while the pointer moves in the
+ * air: before a press it would delay the stroke by a report and make the
+ * guest handle a proximity event just as the stroke starts. A press only
+ * needs it if the pointer has not moved since the last time was long ago.
+ */
+#define TIP_APPROACH_PERIOD_NS (5 * NANOSECONDS_PER_SECOND)
+
+static bool hid_tip_approach_due(HIDState *hs, HIDPointerEvent *e, int len)
+{
+    if (hs->kind != HID_TABLET || !hs->tip_pressure || !hs->n ||
+        len <= 6 + hs->extra_controls || hs->tip_down || hs->tip_approach) {
+        return false;
+    }
+    /* not in the middle of a drag with another button */
+    if (e->buttons_state && !(e->buttons_state & 0x01)) {
+        return false;
+    }
+    return !hs->tip_approach_ns ||
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - hs->tip_approach_ns >=
+           TIP_APPROACH_PERIOD_NS;
+}
+
 int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 {
     int dx, dy, dz, horizontal, l;
@@ -390,19 +428,11 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     index = (hs->n ? hs->head : hs->head - 1);
     e = &hs->ptr.queue[index & QUEUE_MASK];
 
-    /*
-     * A pen comes into range before its tip touches. Mac OS X announces a
-     * tablet (a proximity event with its device ID) only when In Range
-     * changes, and Photoshop ignores the tablet data of a device it has not
-     * seen come into proximity since it started. So before each press, report
-     * the pen out of range once, at the same place and without buttons; the
-     * press itself, left in the queue, follows in range.
-     */
-    if (hs->kind == HID_TABLET && hs->tip_pressure && len > 6 + hs->extra_controls &&
-        (e->buttons_state & 0x01) && !hs->tip_down && !hs->tip_approach) {
+    if (hid_tip_approach_due(hs, e, len)) {
         hs->tip_approach = true;
+        hs->tip_approach_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         l = 0;
-        buf[l++] = 0;
+        buf[l++] = e->buttons_state & ~0x01;
         buf[l++] = e->xdx & 0xff;
         buf[l++] = e->xdx >> 8;
         buf[l++] = e->ydy & 0xff;
@@ -558,6 +588,7 @@ void hid_reset(HIDState *hs)
         memset(hs->ptr.horizontal, 0, sizeof(hs->ptr.horizontal));
         hs->tip_down = false;
         hs->tip_approach = false;
+        hs->tip_approach_ns = 0;
         break;
     }
     hs->head = 0;
