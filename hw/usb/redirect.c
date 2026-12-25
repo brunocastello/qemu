@@ -41,9 +41,9 @@
 #include <usbredirparser.h>
 #include <usbredirfilter.h>
 
-#include "hw/qdev-properties.h"
-#include "hw/qdev-properties-system.h"
-#include "hw/usb.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/usb/usb.h"
 #include "migration/qemu-file-types.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -113,7 +113,7 @@ struct PacketIdQueue {
 struct USBRedirDevice {
     USBDevice dev;
     /* Properties */
-    CharBackend cs;
+    CharFrontend cs;
     bool enable_streams;
     bool suppress_remote_wake;
     bool in_write;
@@ -142,6 +142,8 @@ struct USBRedirDevice {
     struct usbredirfilter_rule *filter_rules;
     int filter_rules_count;
     int compatible_speedmask;
+    /* A device of unknown speed that is attached at super speed */
+    bool unknown_is_super;
     VMChangeStateEntry *vmstate;
 };
 
@@ -1229,10 +1231,7 @@ static void usbredir_chardev_close_bh(void *opaque)
         usbredirparser_destroy(dev->parser);
         dev->parser = NULL;
     }
-    if (dev->watch) {
-        g_source_remove(dev->watch);
-        dev->watch = 0;
-    }
+    g_clear_handle_id(&dev->watch, g_source_remove);
 }
 
 static void usbredir_create_parser(USBRedirDevice *dev)
@@ -1394,6 +1393,7 @@ static void usbredir_chardev_event(void *opaque, QEMUChrEvent event)
     case CHR_EVENT_BREAK:
     case CHR_EVENT_MUX_IN:
     case CHR_EVENT_MUX_OUT:
+    case CHR_EVENT_RESIZE:
         /* Ignore */
         break;
     }
@@ -1498,9 +1498,7 @@ static void usbredir_unrealize(USBDevice *udev)
     if (dev->parser) {
         usbredirparser_destroy(dev->parser);
     }
-    if (dev->watch) {
-        g_source_remove(dev->watch);
-    }
+    g_clear_handle_id(&dev->watch, g_source_remove);
 
     free(dev->filter_rules);
     qemu_del_vm_change_state_handler(dev->vmstate);
@@ -1673,6 +1671,7 @@ static void usbredir_device_connect(void *priv,
         return;
     }
 
+    dev->unknown_is_super = false;
     switch (device_connect->speed) {
     case usb_redir_speed_low:
         speed = "low speed";
@@ -1699,7 +1698,8 @@ static void usbredir_device_connect(void *priv,
          * unknown for one (SuperSpeedPlus). Only a SuperSpeed link has
          * bulk endpoints of 1024 bytes.
          */
-        if (usbredir_has_superspeed_endpoints(dev)) {
+        dev->unknown_is_super = usbredir_has_superspeed_endpoints(dev);
+        if (dev->unknown_is_super) {
             speed = "unknown speed, taken for super speed";
             dev->dev.speed = USB_SPEED_SUPER;
         } else {
@@ -2034,7 +2034,8 @@ static void usbredir_control_packet(void *priv, uint64_t id,
      * to work when they are not attached at superspeed: redirected to a not
      * superspeed capable hcd, or announced at a speed we do not know.
      */
-    if (dev->dev.speed != USB_SPEED_SUPER &&
+    if ((dev->dev.speed != USB_SPEED_SUPER ||
+         !(dev->dev.port->speedmask & USB_SPEED_MASK_SUPER)) &&
             control_packet->requesttype == 0x80 &&
             control_packet->request == 6 &&
             control_packet->value == 0x100 && control_packet->index == 0 &&
@@ -2282,7 +2283,8 @@ static int usbredir_post_load(void *priv, int version_id)
         dev->dev.speed = USB_SPEED_SUPER;
         break;
     default:
-        dev->dev.speed = USB_SPEED_FULL;
+        dev->dev.speed = dev->unknown_is_super ? USB_SPEED_SUPER
+                                               : USB_SPEED_FULL;
     }
     dev->dev.speedmask = (1 << dev->dev.speed);
 
@@ -2607,11 +2609,38 @@ static const VMStateDescription usbredir_interface_info_vmstate = {
 
 
 /* And finally the USBRedirDevice vmstate itself */
+static bool usbredir_unknown_is_super_needed(void *priv)
+{
+    USBRedirDevice *dev = priv;
+
+    return dev->unknown_is_super;
+}
+
+static const VMStateDescription usbredir_unknown_is_super_vmstate = {
+    .name = "usb-redir/unknown-is-super",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = usbredir_unknown_is_super_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(unknown_is_super, USBRedirDevice),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int usbredir_pre_load(void *priv)
+{
+    USBRedirDevice *dev = priv;
+
+    dev->unknown_is_super = false;
+    return 0;
+}
+
 static const VMStateDescription usbredir_vmstate = {
     .name = "usb-redir",
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_save = usbredir_pre_save,
+    .pre_load = usbredir_pre_load,
     .post_load = usbredir_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_USB_DEVICE(dev, USBRedirDevice),
@@ -2640,6 +2669,10 @@ static const VMStateDescription usbredir_vmstate = {
                        usbredir_interface_info_vmstate,
                        struct usb_redir_interface_info_header),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &usbredir_unknown_is_super_vmstate,
+        NULL
     }
 };
 
@@ -2652,7 +2685,7 @@ static const Property usbredir_properties[] = {
                      suppress_remote_wake, true),
 };
 
-static void usbredir_class_initfn(ObjectClass *klass, void *data)
+static void usbredir_class_initfn(ObjectClass *klass, const void *data)
 {
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -2689,6 +2722,7 @@ static const TypeInfo usbredir_dev_info = {
     .instance_size = sizeof(USBRedirDevice),
     .class_init    = usbredir_class_initfn,
     .instance_init = usbredir_instance_init,
+    .secure        = true,
 };
 module_obj(TYPE_USB_REDIR);
 module_kconfig(USB);

@@ -16,9 +16,9 @@
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qemu/module.h"
-#include "hw/qdev-properties.h"
-#include "hw/qdev-properties-system.h"
-#include "hw/usb.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/usb/usb.h"
 #include "migration/vmstate.h"
 #include "desc.h"
 #include "chardev/char-fe.h"
@@ -684,7 +684,7 @@ static const Property usb_camera_properties[] = {
     DEFINE_PROP_UINT32("mjpeg", USBCameraState, mjpeg, 0),
 };
 
-static void usb_camera_class_init(ObjectClass *klass, void *data)
+static void usb_camera_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     USBDeviceClass *k = USB_DEVICE_CLASS(klass);

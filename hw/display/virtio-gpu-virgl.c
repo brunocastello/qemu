@@ -20,7 +20,9 @@
 #include "hw/virtio/virtio-gpu-bswap.h"
 #include "hw/virtio/virtio-gpu-pixman.h"
 
+#ifdef CONFIG_EGL
 #include "ui/egl-helpers.h"
+#endif
 
 #define VIRGL_RENDERER_UNSTABLE_APIS
 #include <virglrenderer.h>
@@ -44,13 +46,28 @@
      VIRGL_VERSION_MICRO >= (micro))
 #endif
 
+/*
+ * Not on macOS: HVF maps the memory that is behind the host address when
+ * hv_vm_map() is called, and the guest does not see a later mmap() there.
+ */
+#define VIRGL_HAS_MAP_FIXED \
+    (VIRGL_CHECK_VERSION(1, 3, 0) && !IS_ENABLED(CONFIG_WIN32) && \
+     !IS_ENABLED(CONFIG_DARWIN))
+
+#ifndef CONFIG_EGL
+/* OpenGL from the system only, e.g. "-display cocoa,gl=core" */
+#define qemu_egl_display ((void *)NULL)
+#define qemu_egl_angle_native_device ((void *)NULL)
+#endif
+
 struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
+    void *map_fixed;
     /* RESOURCE_UNREF that arrived while the blob mapping was still being
      * torn down; completed (virgl unref + response) once the MR finalizes. */
     struct virtio_gpu_ctrl_command *unref_cmd;
-    /* A MAP_BLOB is suspended at the cmdq head (renderer_blocked held)
+    /* A command is suspended at the cmdq head (renderer_blocked held)
      * until the in-flight unmap of this resource finalizes. */
     bool map_blocked;
 };
@@ -68,6 +85,18 @@ virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
     return container_of(res, struct virtio_gpu_virgl_resource, base);
 }
 
+/* Hold the queue at the current command until @res is unmapped */
+static void virtio_gpu_virgl_wait_for_unmap(VirtIOGPU *g,
+                                            struct virtio_gpu_virgl_resource *res,
+                                            bool *cmd_suspended)
+{
+    if (!res->map_blocked) {
+        res->map_blocked = true;
+        VIRTIO_GPU_BASE(g)->renderer_blocked++;
+    }
+    *cmd_suspended = true;
+}
+
 /*
  * A guest may reuse a resource id as soon as it has queued the UNREF, but
  * the UNREF of a mapped blob completes only when its MemoryRegion
@@ -83,11 +112,7 @@ virtio_gpu_virgl_create_waits_for_unref(VirtIOGPU *g,
     if (!res->unref_cmd) {
         return false;
     }
-    if (!res->map_blocked) {
-        res->map_blocked = true;
-        VIRTIO_GPU_BASE(g)->renderer_blocked++;
-    }
-    *cmd_suspended = true;
+    virtio_gpu_virgl_wait_for_unmap(g, res, cmd_suspended);
     return true;
 }
 
@@ -99,15 +124,22 @@ virgl_get_egl_display(G_GNUC_UNUSED void *cookie)
 }
 #endif
 
+static void virtio_gpu_virgl_complete_cmd(VirtIOGPU *g,
+                                          struct virtio_gpu_ctrl_command *cmd);
+
 #if VIRGL_VERSION_MAJOR >= 1
+enum virtio_gpu_virgl_hostmem_region_mapping_state {
+    VIRTIO_GPU_MR_MAPPED,
+    VIRTIO_GPU_MR_UNMAP_STARTED,
+    VIRTIO_GPU_MR_UNMAP_COMPLETED,
+};
+
 struct virtio_gpu_virgl_hostmem_region {
     Object parent_obj;
     MemoryRegion mr;
     struct VirtIOGPU *g;
     struct virtio_gpu_virgl_resource *res;
-    /* Subregion detached; the MR is being finalized asynchronously. */
-    bool unmapping;
-    bool finish_unmapping;
+    enum virtio_gpu_virgl_hostmem_region_mapping_state mapping_state;
     QTAILQ_ENTRY(virtio_gpu_virgl_hostmem_region) done_next;
 };
 
@@ -122,21 +154,21 @@ to_hostmem_region(MemoryRegion *mr)
     return container_of(mr, struct virtio_gpu_virgl_hostmem_region, mr);
 }
 
+static void virtio_gpu_virgl_resource_free(VirtIOGPU *g,
+                                           struct virtio_gpu_virgl_resource *res);
+
 /*
  * Finish the unmap of a hostmem region whose MemoryRegion has finalized:
  * drop the virgl mapping, and complete a RESOURCE_UNREF that was deferred
  * behind it.  Main-loop only (virglrenderer runs on the GL thread).
  */
-static void
+static int
 virtio_gpu_virgl_finish_unmap(VirtIOGPU *g,
                               struct virtio_gpu_virgl_hostmem_region *vmr)
 {
     struct virtio_gpu_virgl_resource *res = vmr->res;
-    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
+    struct virtio_gpu_ctrl_command *cmd = res->unref_cmd;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
-    struct virtio_gpu_ctrl_command *cmd;
-    struct iovec *res_iovs = NULL;
-    int num_iovs = 0;
     int ret;
 
     QTAILQ_REMOVE(&gl->unmap_done_list, vmr, done_next);
@@ -152,39 +184,39 @@ virtio_gpu_virgl_finish_unmap(VirtIOGPU *g,
 
     if (res->map_blocked) {
         res->map_blocked = false;
-        b->renderer_blocked--;
+        VIRTIO_GPU_BASE(g)->renderer_blocked--;
     }
 
-    cmd = res->unref_cmd;
-    if (!cmd) {
-        return;
+    if (cmd) {
+        virtio_gpu_virgl_resource_free(g, res);
+        virtio_gpu_virgl_complete_cmd(g, cmd);
+        if (cmd->finished) {
+            g_free(cmd);
+        } else {
+            virtio_gpu_queue_fence(g, cmd);
+        }
     }
-    res->unref_cmd = NULL;
-
-    virgl_renderer_resource_detach_iov(res->base.resource_id,
-                                       &res_iovs, &num_iovs);
-    if (res_iovs != NULL && num_iovs != 0) {
-        virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
-    }
-    virgl_renderer_resource_unref(res->base.resource_id);
-    QTAILQ_REMOVE(&g->reslist, &res->base, next);
-    g_free(res);
-
-    virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-    g_free(cmd);
+    return ret;
 }
 
 static void virtio_gpu_virgl_resume_cmdq_bh(void *opaque)
 {
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
     struct virtio_gpu_virgl_hostmem_region *vmr;
 
+    virgl_renderer_force_ctx_0();
     while ((vmr = QTAILQ_FIRST(&gl->unmap_done_list)) != NULL) {
         virtio_gpu_virgl_finish_unmap(g, vmr);
     }
 
-    virtio_gpu_process_cmdq(g);
+    /*
+     * Not just virtio_gpu_process_cmdq(): while a reset waits for blobs to
+     * be unmapped commands stay in the virtqueue, and the guest does not
+     * notify again for those.
+     */
+    vgc->handle_ctrl(VIRTIO_DEVICE(g), g->ctrl_vq);
 }
 
 /*
@@ -192,12 +224,12 @@ static void virtio_gpu_virgl_resume_cmdq_bh(void *opaque)
  * virtio-gpu (a flat view still under an RCU reader), so the virgl mapping
  * stays alive until the MR is fully unreferenced and freed; only then is
  * the resource unmapped.  That grace period is on the order of 100 ms, and
- * blocking the whole control queue for it (as upstream does) turns a burst
- * of unmaps into multi-second round trips for every other command -- past
- * a WDDM guest's GPU-scheduler timeout.  The queue therefore keeps flowing:
- * UNMAP_BLOB is answered once the subregion is gone (the guest cannot reach
- * the pages any more), and only work that needs the virgl unmap to have
- * happened -- an UNREF of the resource, a re-MAP -- waits for it.
+ * blocking the whole control queue for it turns a burst of unmaps into
+ * multi-second round trips for every other command -- past a WDDM guest's
+ * GPU-scheduler timeout.  The queue therefore keeps flowing: UNMAP_BLOB is
+ * answered once the subregion is gone (the guest cannot reach the pages any
+ * more), and only work that needs the virgl unmap to have happened -- an
+ * UNREF of the resource, a re-MAP -- waits for it.
  */
 static void virtio_gpu_virgl_hostmem_region_finalize(Object *obj)
 {
@@ -208,7 +240,7 @@ static void virtio_gpu_virgl_hostmem_region_finalize(Object *obj)
         return;
     }
 
-    vmr->finish_unmapping = true;
+    vmr->mapping_state = VIRTIO_GPU_MR_UNMAP_COMPLETED;
 
     /*
      * memory_region_unref() is executed from RCU thread context, while
@@ -242,6 +274,9 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
     g_autofree char *name = NULL;
     struct virtio_gpu_virgl_hostmem_region *vmr;
     VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
+#if VIRGL_HAS_MAP_FIXED
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+#endif
     MemoryRegion *mr;
     uint64_t size;
     void *data;
@@ -251,6 +286,41 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
         qemu_log_mask(LOG_GUEST_ERROR, "%s: hostmem disabled\n", __func__);
         return -EOPNOTSUPP;
     }
+
+#if VIRGL_HAS_MAP_FIXED
+    /*
+     * virgl_renderer_resource_map_fixed() allows to create multiple
+     * mappings of the same resource, while virgl_renderer_resource_map()
+     * not. Don't allow mapping same resource twice.
+     */
+    if (res->map_fixed || res->mr) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: failed to map(fixed) virgl resource: already mapped\n",
+                      __func__);
+        return -EBUSY;
+    }
+
+    ret = virgl_renderer_resource_map_fixed(res->base.resource_id,
+                                            gl->hostmem_mmap + offset);
+    switch (ret) {
+    case 0:
+        res->map_fixed = gl->hostmem_mmap + offset;
+        return 0;
+
+    case -EOPNOTSUPP:
+        /*
+         * MAP_FIXED is unsupported by this resource.
+         * Mapping falls back to a blob subregion method in that case.
+         */
+        break;
+
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: failed to map(fixed) virgl resource: %s\n",
+                      __func__, strerror(-ret));
+        return ret;
+    }
+#endif
 
     ret = virgl_renderer_resource_map(res->base.resource_id, &data, &size);
     if (ret) {
@@ -265,13 +335,15 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
                             TYPE_VIRTIO_GPU_VIRGL_HOSTMEM_REGION);
     vmr->g = g;
     vmr->res = res;
+    vmr->mapping_state = VIRTIO_GPU_MR_MAPPED;
 
     mr = &vmr->mr;
     memory_region_init_ram_ptr(mr, OBJECT(vmr), "mr", size, data);
-    memory_region_add_subregion(&b->hostmem, offset, mr);
-    memory_region_set_enabled(mr, true);
+    memory_region_add_subregion_overlap(&b->hostmem, offset, mr, 1);
 
     res->mr = mr;
+
+    trace_virtio_gpu_cmd_res_map_blob(res->base.resource_id, vmr, mr);
 
     return 0;
 }
@@ -285,126 +357,91 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
  *    main loop, which drops the virgl mapping and completes any UNREF
  *    deferred behind it (virtio_gpu_virgl_finish_unmap).
  *
- * Returns true while the unmap is still in flight (res->mr stays set until
- * it completes), false when the resource is unmapped on return.
+ * Sets *in_flight while res->mr has yet to go away.
  */
-static bool
+static int
 virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
-                                     struct virtio_gpu_virgl_resource *res)
+                                     struct virtio_gpu_virgl_resource *res,
+                                     bool *in_flight)
 {
     struct virtio_gpu_virgl_hostmem_region *vmr;
     VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
     MemoryRegion *mr = res->mr;
 
+#if VIRGL_HAS_MAP_FIXED
+    if (res->map_fixed) {
+        if (mmap(res->map_fixed, res->base.blob_size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0) == MAP_FAILED) {
+            int ret = -errno;
+            error_report("%s: failed to unmap(fixed) virgl resource: %s",
+                          __func__, strerror(-ret));
+            return ret;
+        }
+
+        res->map_fixed = NULL;
+    }
+#endif
+
     if (!mr) {
-        return false;
+        return 0;
     }
 
     vmr = to_hostmem_region(res->mr);
 
-    if (vmr->finish_unmapping) {
-        /* Finalized, but the completion BH has not run yet: finish here. */
-        virtio_gpu_virgl_finish_unmap(g, vmr);
-        return false;
-    }
+    trace_virtio_gpu_cmd_res_unmap_blob(res->base.resource_id, mr,
+                                        vmr->mapping_state);
 
-    if (!vmr->unmapping) {
-        vmr->unmapping = true;
+    switch (vmr->mapping_state) {
+    case VIRTIO_GPU_MR_UNMAP_COMPLETED:
+        /* Finalized, but the completion BH has not run yet: finish here. */
+        return virtio_gpu_virgl_finish_unmap(g, vmr);
+
+    case VIRTIO_GPU_MR_MAPPED:
+        vmr->mapping_state = VIRTIO_GPU_MR_UNMAP_STARTED;
+
         /* memory region owns self res->mr object and frees it by itself */
-        memory_region_set_enabled(mr, false);
         memory_region_del_subregion(&b->hostmem, mr);
         object_unparent(OBJECT(vmr));
+
+        /* Fallthrough */
+    case VIRTIO_GPU_MR_UNMAP_STARTED:
+        *in_flight = true;
+        break;
     }
 
-    return true;
-}
-
-static void
-virtio_gpu_virgl_destroy_hostmem_region(VirtIOGPU *g,
-                                        struct virtio_gpu_virgl_resource *res)
-{
-    struct virtio_gpu_virgl_hostmem_region *vmr = to_hostmem_region(res->mr);
-    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
-    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
-
-    /*
-     * Reset drops queued commands without a response (see the cmdq flush in
-     * virtio_gpu_reset); a deferred UNREF is no different.  The resource is
-     * being destroyed by the caller either way.
-     */
-    if (res->unref_cmd) {
-        g_free(res->unref_cmd);
-        res->unref_cmd = NULL;
-    }
-    if (res->map_blocked) {
-        res->map_blocked = false;
-        b->renderer_blocked--;
-    }
-
-    /*
-     * vmr is not QOM-owned, so object_finalize() does not free it; the unmap
-     * completion normally does. Reset can run here at any stage of an
-     * in-flight unmap, where the completion may not run. This and the
-     * finalizer both hold the BQL, so free vmr or hand it to
-     * object_finalize() per the stage.
-     */
-    if (vmr->finish_unmapping) {
-        /* Finalizer ran; the completion BH has not: just free vmr. */
-        QTAILQ_REMOVE(&gl->unmap_done_list, vmr, done_next);
-        res->mr = NULL;
-        g_free(vmr);
-        virgl_renderer_resource_unmap(res->base.resource_id);
-        return;
-    }
-
-    if (vmr->unmapping) {
-        /* Async unmap detached the subregion; let the finalizer free vmr. */
-        OBJECT(vmr)->free = g_free;
-        vmr->g = NULL;
-        res->mr = NULL;
-        return;
-    }
-
-    /* No unmap in flight; tear down here and neutralize the finalizer. */
-    OBJECT(vmr)->free = g_free;
-    vmr->g = NULL;
-    memory_region_set_enabled(res->mr, false);
-    memory_region_del_subregion(&b->hostmem, res->mr);
-    object_unparent(OBJECT(vmr));
-    res->mr = NULL;
-
-    virgl_renderer_resource_unmap(res->base.resource_id);
+    return 0;
 }
 #endif
 
-void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
-                                       struct virtio_gpu_simple_resource *res,
-                                       Error **errp)
+static struct virtio_gpu_virgl_resource *
+virtio_gpu_virgl_resource_new(uint32_t resource_id, uint32_t width,
+                              uint32_t height, uint32_t format)
 {
-    struct virtio_gpu_virgl_resource *vres =
-        container_of(res, struct virtio_gpu_virgl_resource, base);
-    struct iovec *res_iovs = NULL;
-    int num_iovs = 0;
+    struct virtio_gpu_virgl_resource *res;
+
+    res = g_new0(struct virtio_gpu_virgl_resource, 1);
+    virtio_gpu_simple_resource_init(&res->base, resource_id);
+    res->base.width = width;
+    res->base.height = height;
+    res->base.format = format;
+
+    return res;
+}
 
 #if VIRGL_VERSION_MAJOR >= 1
-    if (vres->mr) {
-        virtio_gpu_virgl_destroy_hostmem_region(g, vres);
-    }
-#endif
+static struct virtio_gpu_virgl_resource *
+virtio_gpu_virgl_resource_new_blob(uint32_t resource_id, uint64_t blob_size)
+{
+    struct virtio_gpu_virgl_resource *res;
 
-    virgl_renderer_resource_detach_iov(res->resource_id, &res_iovs, &num_iovs);
-    if (res_iovs && num_iovs) {
-        virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
-    }
-    /* The detached iov is the same allocation virgl took at attach time;
-     * clear res->iov so the base destroy does not free it again. */
-    res->iov = NULL;
-    res->iov_cnt = 0;
+    res = g_new0(struct virtio_gpu_virgl_resource, 1);
+    virtio_gpu_simple_resource_init(&res->base, resource_id);
+    res->base.blob_size = blob_size;
 
-    virgl_renderer_resource_unref(res->resource_id);
-
-    virtio_gpu_resource_destroy(g, res, errp);
+    return res;
 }
+#endif
 
 static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
                                          struct virtio_gpu_ctrl_command *cmd,
@@ -436,12 +473,8 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
         return;
     }
 
-    res = g_new0(struct virtio_gpu_virgl_resource, 1);
-    res->base.width = c2d.width;
-    res->base.height = c2d.height;
-    res->base.format = c2d.format;
-    res->base.resource_id = c2d.resource_id;
-    res->base.dmabuf_fd = -1;
+    res = virtio_gpu_virgl_resource_new(c2d.resource_id, c2d.width,
+                                        c2d.height, c2d.format);
     QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
 
     args.handle = c2d.resource_id;
@@ -488,12 +521,8 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
         return;
     }
 
-    res = g_new0(struct virtio_gpu_virgl_resource, 1);
-    res->base.width = c3d.width;
-    res->base.height = c3d.height;
-    res->base.format = c3d.format;
-    res->base.resource_id = c3d.resource_id;
-    res->base.dmabuf_fd = -1;
+    res = virtio_gpu_virgl_resource_new(c3d.resource_id, c3d.width,
+                                        c3d.height, c3d.format);
     QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
 
     args.handle = c3d.resource_id;
@@ -510,34 +539,72 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
     virgl_renderer_resource_create(&args, NULL, 0);
 }
 
+static void virtio_gpu_virgl_resource_free(VirtIOGPU *g,
+                                           struct virtio_gpu_virgl_resource *res)
+{
+    struct iovec *res_iovs = NULL;
+    int num_iovs = 0;
+
+    virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
+
+    virgl_renderer_force_ctx_0();
+    virgl_renderer_resource_detach_iov(res->base.resource_id,
+                                       &res_iovs,
+                                       &num_iovs);
+    res->base.iov = res_iovs;
+    res->base.iov_cnt = num_iovs;
+    virgl_renderer_resource_unref(res->base.resource_id);
+
+    QTAILQ_REMOVE(&g->reslist, &res->base, next);
+
+    virtio_gpu_cleanup_mapping(g, &res->base);
+    g_free(res);
+}
+
+static int
+virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
+                                struct virtio_gpu_virgl_resource *res,
+                                bool *in_flight)
+{
+#if VIRGL_VERSION_MAJOR >= 1
+    int ret;
+
+    ret = virtio_gpu_virgl_unmap_resource_blob(g, res, in_flight);
+    if (ret) {
+        return ret;
+    }
+    if (*in_flight) {
+        return 0;
+    }
+#endif
+
+    virtio_gpu_virgl_resource_free(g, res);
+    return 0;
+}
+
 static void virgl_cmd_resource_unref(VirtIOGPU *g,
-                                     struct virtio_gpu_ctrl_command *cmd,
-                                     bool *cmd_suspended)
+                                     struct virtio_gpu_ctrl_command *cmd)
 {
     struct virtio_gpu_resource_unref unref;
     struct virtio_gpu_virgl_resource *res;
-    struct iovec *res_iovs = NULL;
-    int num_iovs = 0;
+    bool in_flight = false;
 
     VIRTIO_GPU_FILL_CMD(unref);
     trace_virtio_gpu_cmd_res_unref(unref.resource_id);
 
     res = virtio_gpu_virgl_find_resource(g, unref.resource_id);
-    if (!res) {
+    if (!res || res->unref_cmd) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource does not exist %d\n",
                       __func__, unref.resource_id);
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
         return;
     }
 
-#if VIRGL_VERSION_MAJOR >= 1
-    if (res->unref_cmd) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: resource %d already being unref'd\n",
-                      __func__, unref.resource_id);
-        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+    if (virtio_gpu_virgl_resource_unref(g, res, &in_flight)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
     }
-    if (virtio_gpu_virgl_unmap_resource_blob(g, res)) {
+    if (in_flight) {
         /*
          * The mapping is still being torn down: the virgl unref must wait
          * for it, and so must this command's completion -- but not the
@@ -546,21 +613,33 @@ static void virgl_cmd_resource_unref(VirtIOGPU *g,
          */
         res->unref_cmd = cmd;
         cmd->deferred = true;
-        return;
     }
-#endif
+}
 
-    virgl_renderer_resource_detach_iov(unref.resource_id,
-                                       &res_iovs,
-                                       &num_iovs);
-    if (res_iovs != NULL && num_iovs != 0) {
-        virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
+void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
+                                       struct virtio_gpu_simple_resource *base,
+                                       Error **errp)
+{
+    struct virtio_gpu_virgl_resource *res;
+    bool in_flight = false;
+
+    res = container_of(base, struct virtio_gpu_virgl_resource, base);
+
+    /* A reset drops the commands in progress without a response */
+    if (res->unref_cmd) {
+        virtqueue_detach_element(res->unref_cmd->vq, &res->unref_cmd->elem, 0);
+        g_free(res->unref_cmd);
+        res->unref_cmd = NULL;
     }
-    virgl_renderer_resource_unref(unref.resource_id);
+    if (res->map_blocked) {
+        res->map_blocked = false;
+        VIRTIO_GPU_BASE(g)->renderer_blocked--;
+    }
 
-    QTAILQ_REMOVE(&g->reslist, &res->base, next);
-
-    g_free(res);
+    /* Destroyed by virtio_gpu_virgl_reset() if the unmap is in flight */
+    if (virtio_gpu_virgl_resource_unref(g, res, &in_flight)) {
+        error_setg(errp, "failed to destroy virgl resource");
+    }
 }
 
 static void virgl_cmd_context_create(VirtIOGPU *g,
@@ -610,7 +689,7 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
         return;
     }
 
-    dpy_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
+    qemu_console_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
 }
 
 static void virgl_cmd_resource_flush(VirtIOGPU *g,
@@ -635,6 +714,8 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd)
 {
     struct virtio_gpu_set_scanout ss;
+    struct virgl_renderer_resource_info info;
+    ScanoutTextureNative native = NO_NATIVE_TEXTURE;
     int ret;
 
     VIRTIO_GPU_FILL_CMD(ss);
@@ -648,75 +729,59 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         return;
     }
 
-    if (ss.resource_id && ss.r.width && ss.r.height) {
-        struct virgl_renderer_resource_info info;
-        ScanoutTextureNative native = NO_NATIVE_TEXTURE;
+    if (!ss.resource_id) {
+        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
+        return;
+    }
 
 #if VIRGL_VERSION_MAJOR >= 1
-        struct virgl_renderer_resource_info_ext ext;
-        memset(&ext, 0, sizeof(ext));
-        ret = virgl_renderer_resource_get_info_ext(ss.resource_id, &ext);
-        info = ext.base;
-        /* fallback to older version */
-        native = (ScanoutTextureNative){
-            .type = ext.d3d_tex2d ? SCANOUT_TEXTURE_NATIVE_TYPE_D3D :
-                                    SCANOUT_TEXTURE_NATIVE_TYPE_NONE,
-            .handle = ext.d3d_tex2d,
-        };
-#if VIRGL_RENDERER_RESOURCE_INFO_EXT_VERSION >= NATIVE_HANDLE_SUPPORT_VERSION
-        if (ext.version >= VIRGL_RENDERER_RESOURCE_INFO_EXT_VERSION) {
-            switch (ext.native_type) {
-#ifdef CONFIG_METAL
-            case VIRGL_NATIVE_HANDLE_METAL_TEXTURE: {
-                native.type = SCANOUT_TEXTURE_NATIVE_TYPE_METAL;
-                native.handle = ext.native_handle;
-                break;
-            }
-#endif
-            case VIRGL_NATIVE_HANDLE_NONE:
-            case VIRGL_NATIVE_HANDLE_D3D_TEX2D: {
-                /* already handled above */
-                break;
-            }
-            default: {
-                /* ignore unsupported hint texture type */
-                break;
-            }
-            }
-        }
-#endif
-#else /* VIRGL_VERSION_MAJOR < 1 */
-        memset(&info, 0, sizeof(info));
-        ret = virgl_renderer_resource_get_info(ss.resource_id, &info);
-#endif
-        if (ret) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "%s: illegal resource specified %d\n",
-                          __func__, ss.resource_id);
-            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-            return;
-        }
-        g->parent_obj.enable = 1;
-        qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
-                            ss.r.width, ss.r.height);
-        virgl_renderer_force_ctx_0();
-        dpy_gl_scanout_texture(
-            g->parent_obj.scanout[ss.scanout_id].con, info.tex_id,
-            info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
-            info.width, info.height,
-            ss.r.x, ss.r.y, ss.r.width, ss.r.height,
-            native, NULL);
-    } else if (g->parent_obj.enable) {
-        /*
-         * Disabling a scanout that never showed a resource leaves
-         * virtio-vga on the VGA framebuffer. Windows' viogpu3d disables
-         * the scanout repeatedly during boot, before DWM's first frame,
-         * which otherwise blanks the boot screen for many seconds.
-         */
-        dpy_gfx_replace_surface(
-            g->parent_obj.scanout[ss.scanout_id].con, NULL);
-        dpy_gl_scanout_disable(g->parent_obj.scanout[ss.scanout_id].con);
+    struct virgl_renderer_resource_info_ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ret = virgl_renderer_resource_get_info_ext(ss.resource_id, &ext);
+    info = ext.base;
+    /* fallback to older version */
+    if (ext.d3d_tex2d) {
+        native.type = SCANOUT_TEXTURE_NATIVE_TYPE_D3D;
+        native.handle = ext.d3d_tex2d;
     }
+#if VIRGL_RENDERER_RESOURCE_INFO_EXT_VERSION >= NATIVE_HANDLE_SUPPORT_VERSION && \
+    defined(CONFIG_METAL)
+    if (ext.version >= VIRGL_RENDERER_RESOURCE_INFO_EXT_VERSION &&
+        ext.native_type == VIRGL_NATIVE_HANDLE_METAL_TEXTURE) {
+        native.type = SCANOUT_TEXTURE_NATIVE_TYPE_METAL;
+        native.handle = ext.native_handle;
+    }
+#endif
+#else
+    memset(&info, 0, sizeof(info));
+    ret = virgl_renderer_resource_get_info(ss.resource_id, &info);
+#endif
+
+    if (ret) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: illegal resource specified %d\n",
+                      __func__, ss.resource_id);
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+        return;
+    }
+    if (!virtio_gpu_check_scanout_bounds(ss.scanout_id, ss.resource_id,
+                                         info.width, info.height, &ss.r,
+                                         &cmd->error)) {
+        return;
+    }
+
+    g->parent_obj.enable = 1;
+    virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
+
+    qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
+                        ss.r.width, ss.r.height);
+    virgl_renderer_force_ctx_0();
+    qemu_console_gl_scanout_texture(
+        g->parent_obj.scanout[ss.scanout_id].con, info.tex_id,
+        info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
+        info.width, info.height,
+        ss.r.x, ss.r.y, ss.r.width, ss.r.height,
+        native, NULL);
     g->parent_obj.scanout[ss.scanout_id].resource_id = ss.resource_id;
 }
 
@@ -738,7 +803,11 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
         return;
     }
 
-    buf = g_malloc(cs.size);
+    buf = g_try_malloc(cs.size);
+    if (!buf && cs.size) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+        return;
+    }
     s = iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num,
                    sizeof(cs), buf, cs.size);
     if (s != cs.size) {
@@ -833,7 +902,7 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
 
     ret = virtio_gpu_create_mapping_iov(g, att_rb.nr_entries, sizeof(att_rb),
                                         cmd, NULL, &res_iovs, &res_niov);
-    if (ret != 0) {
+    if (ret < 0) {
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
     }
@@ -941,6 +1010,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
 {
     struct virgl_renderer_resource_create_blob_args virgl_args = { 0 };
     g_autofree struct virtio_gpu_virgl_resource *res = NULL;
+    struct virtio_gpu_virgl_resource *old;
     struct virtio_gpu_resource_create_blob cblob;
     struct virgl_renderer_resource_info info;
     int ret;
@@ -961,30 +1031,24 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
         return;
     }
 
-    {
-        struct virtio_gpu_virgl_resource *old =
-            virtio_gpu_virgl_find_resource(g, cblob.resource_id);
-        if (old) {
-            if (virtio_gpu_virgl_create_waits_for_unref(g, old, cmd_suspended)) {
-                return;
-            }
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: resource already exists %d\n",
-                          __func__, cblob.resource_id);
-            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+    old = virtio_gpu_virgl_find_resource(g, cblob.resource_id);
+    if (old) {
+        if (virtio_gpu_virgl_create_waits_for_unref(g, old, cmd_suspended)) {
             return;
         }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: resource already exists %d\n",
+                      __func__, cblob.resource_id);
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+        return;
     }
 
-    res = g_new0(struct virtio_gpu_virgl_resource, 1);
-    res->base.resource_id = cblob.resource_id;
-    res->base.blob_size = cblob.size;
-    res->base.dmabuf_fd = -1;
+    res = virtio_gpu_virgl_resource_new_blob(cblob.resource_id, cblob.size);
 
     if (cblob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D) {
         ret = virtio_gpu_create_mapping_iov(g, cblob.nr_entries, sizeof(cblob),
                                             cmd, &res->base.addrs,
                                             &res->base.iov, &res->base.iov_cnt);
-        if (ret != 0) {
+        if (ret < 0) {
             cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
             return;
         }
@@ -1033,47 +1097,47 @@ static void virgl_cmd_resource_map_blob(VirtIOGPU *g,
     struct virtio_gpu_resource_map_blob mblob;
     struct virtio_gpu_virgl_resource *res;
     struct virtio_gpu_resp_map_info resp;
+    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
     int ret;
 
     VIRTIO_GPU_FILL_CMD(mblob);
     virtio_gpu_map_blob_bswap(&mblob);
 
     res = virtio_gpu_virgl_find_resource(g, mblob.resource_id);
-    if (!res) {
+    if (!res || res->unref_cmd) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource does not exist %d\n",
                       __func__, mblob.resource_id);
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
         return;
     }
 
-    if (res->unref_cmd) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: resource %d is being unref'd\n",
-                      __func__, mblob.resource_id);
-        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+    if (mblob.offset + res->base.blob_size > b->conf.hostmem ||
+        mblob.offset + res->base.blob_size < mblob.offset) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: failed to map virgl resource: invalid offset\n",
+                      __func__);
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
         return;
     }
 
     if (res->mr) {
-        struct virtio_gpu_virgl_hostmem_region *vmr = to_hostmem_region(res->mr);
+        bool in_flight = false;
 
-        if (!vmr->unmapping) {
+        if (to_hostmem_region(res->mr)->mapping_state == VIRTIO_GPU_MR_MAPPED) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: resource %d already mapped\n",
                           __func__, mblob.resource_id);
             cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
             return;
         }
-        if (virtio_gpu_virgl_unmap_resource_blob(g, res)) {
-            /*
-             * Re-mapping a blob whose previous mapping is still being torn
-             * down: the virgl map must follow the virgl unmap, so wait it
-             * out at the cmdq head (rare; the guest normally has the UNREF
-             * or a fresh resource by now).
-             */
-            if (!res->map_blocked) {
-                res->map_blocked = true;
-                VIRTIO_GPU_BASE(g)->renderer_blocked++;
-            }
-            *cmd_suspended = true;
+        /*
+         * Re-mapping a blob whose previous mapping is still being torn
+         * down: the virgl map must follow the virgl unmap, so wait it
+         * out at the cmdq head (rare; the guest normally has the UNREF
+         * or a fresh resource by now).
+         */
+        virtio_gpu_virgl_unmap_resource_blob(g, res, &in_flight);
+        if (in_flight) {
+            virtio_gpu_virgl_wait_for_unmap(g, res, cmd_suspended);
             return;
         }
     }
@@ -1095,20 +1159,15 @@ static void virgl_cmd_resource_unmap_blob(VirtIOGPU *g,
 {
     struct virtio_gpu_resource_unmap_blob ublob;
     struct virtio_gpu_virgl_resource *res;
+    bool in_flight = false;
+    int ret;
 
     VIRTIO_GPU_FILL_CMD(ublob);
     virtio_gpu_unmap_blob_bswap(&ublob);
 
     res = virtio_gpu_virgl_find_resource(g, ublob.resource_id);
-    if (!res) {
+    if (!res || res->unref_cmd) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource does not exist %d\n",
-                      __func__, ublob.resource_id);
-        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-        return;
-    }
-
-    if (res->unref_cmd) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: resource %d is being unref'd\n",
                       __func__, ublob.resource_id);
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
         return;
@@ -1120,7 +1179,11 @@ static void virgl_cmd_resource_unmap_blob(VirtIOGPU *g,
      * the MR to finalize but nothing the guest can do depends on it, except
      * an UNREF or a re-MAP of this resource, which each wait on their own.
      */
-    virtio_gpu_virgl_unmap_resource_blob(g, res);
+    ret = virtio_gpu_virgl_unmap_resource_blob(g, res, &in_flight);
+    if (ret) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        return;
+    }
 }
 
 #if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT)
@@ -1154,9 +1217,10 @@ static bool virgl_scanout_native_blob(VirtIOGPU *g,
             .handle = handle,
         };
         g->parent_obj.enable = 1;
+        virtio_gpu_release_scanout_dmabuf(g, ss->scanout_id);
         qemu_console_resize(scanout->con,
                             ss->r.width, ss->r.height);
-        dpy_gl_scanout_texture(
+        qemu_console_gl_scanout_texture(
             scanout->con, 0,
             false,
             ss->width, ss->height,
@@ -1198,26 +1262,13 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
         return;
     }
 
-    /* The scanout rect sizes the displaysurface (virtio_gpu_update_dmabuf
-     * resizes the console to r.width x r.height, and a zero-area surface
-     * aborts in qemu_memfd_alloc), so bound the rect exactly like
-     * virtio_gpu_do_set_scanout does for non-blob scanouts. */
-    if (ss.width < 16 ||
-        ss.height < 16 ||
-        ss.r.width < 16 ||
-        ss.r.height < 16 ||
-        ss.r.x + ss.r.width > ss.width ||
-        ss.r.y + ss.r.height > ss.height) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: illegal scanout %d bounds for"
-                      " resource %d, rect (%d,%d)+%d,%d, fb %d %d\n",
-                      __func__, ss.scanout_id, ss.resource_id,
-                      ss.r.x, ss.r.y, ss.r.width, ss.r.height,
-                      ss.width, ss.height);
-        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+    if (!virtio_gpu_check_scanout_bounds(ss.scanout_id, ss.resource_id,
+                                         ss.width, ss.height, &ss.r,
+                                         &cmd->error)) {
         return;
     }
 
@@ -1299,12 +1350,15 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         break;
     case VIRTIO_GPU_CMD_SET_SCANOUT:
         virgl_cmd_set_scanout(g, cmd);
+        /* Display callbacks may change the current GL context. */
+        virgl_renderer_force_ctx_0();
         break;
     case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
         virgl_cmd_resource_flush(g, cmd);
+        virgl_renderer_force_ctx_0();
         break;
     case VIRTIO_GPU_CMD_RESOURCE_UNREF:
-        virgl_cmd_resource_unref(g, cmd, &cmd_suspended);
+        virgl_cmd_resource_unref(g, cmd);
         break;
     case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
         /* TODO add security */
@@ -1338,6 +1392,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         break;
     case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
         virgl_cmd_set_scanout_blob(g, cmd);
+        virgl_renderer_force_ctx_0();
         break;
 #endif
     default:
@@ -1356,6 +1411,19 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error);
         return;
     }
+
+    virtio_gpu_virgl_complete_cmd(g, cmd);
+}
+
+/*
+ * Answer a command that was carried out, or have its fence do that: a guest
+ * takes a fence for the end of everything it has queued before.
+ */
+static void virtio_gpu_virgl_complete_cmd(VirtIOGPU *g,
+                                          struct virtio_gpu_ctrl_command *cmd)
+{
+    int ret;
+
     if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
         virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
         return;
@@ -1364,49 +1432,83 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
 #if VIRGL_VERSION_MAJOR >= 1
     if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-        int ret = virgl_renderer_context_create_fence(cmd->cmd_hdr.ctx_id,
-                                            VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
-                                            cmd->cmd_hdr.ring_idx,
-                                            cmd->cmd_hdr.fence_id);
+        const uint32_t flags = VIRGL_RENDERER_FENCE_FLAG_MERGEABLE;
+
+        ret = virgl_renderer_context_create_fence(cmd->cmd_hdr.ctx_id, flags,
+                                                  cmd->cmd_hdr.ring_idx,
+                                                  cmd->cmd_hdr.fence_id);
         if (ret) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: virgl_renderer_context_create_fence error: %s\n",
+                          __func__, strerror(-ret));
             /*
-             * The renderer context is gone (e.g. its render-server
-             * worker died mid-teardown): this fence can never retire
-             * through the timeline.  Complete it now — the cmd is not
-             * yet on fenceq, so responding here both signals the fence
-             * to the guest and keeps it off the queue.  Leaving it
-             * pending wedges the guest's GPU scheduler (VIDEO_TDR_
-             * FAILURE bugcheck on Windows).
+             * The renderer context is gone (e.g. its render server worker
+             * died), so nothing will ever retire this fence. Complete it
+             * now: left pending, it wedges the guest's GPU scheduler.
              */
-            fprintf(stderr,
-                    "%s: create_fence failed (%d) for dead ctx %u; "
-                    "retiring fence %" PRIu64 " immediately\n",
-                    __func__, ret, cmd->cmd_hdr.ctx_id,
-                    (uint64_t)cmd->cmd_hdr.fence_id);
             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
         }
         return;
     }
 #endif
-    virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
+
+    /*
+     * Unlike other virglrenderer functions, this one returns a positive
+     * error code.
+     */
+    ret = virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, 0);
+    if (ret) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: virgl_renderer_create_fence error: %s\n",
+                      __func__, strerror(ret));
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+    }
+}
+
+static bool virgl_fence_is_ring(struct virtio_gpu_ctrl_command *cmd)
+{
+#if VIRGL_VERSION_MAJOR >= 1
+    return cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+#else
+    return false;
+#endif
 }
 
 static void virgl_write_fence(void *opaque, uint32_t fence)
 {
     VirtIOGPU *g = opaque;
-    struct virtio_gpu_ctrl_command *cmd, *tmp;
+    struct virtio_gpu_ctrl_command *cmd, *tmp, *last = NULL;
+
+    /*
+     * virglrenderer retires the context-0 fences in the order they were
+     * created and reports the last of a run it retired together, so every
+     * fenced command queued before the one carrying `fence` is complete,
+     * whatever its id: a guest may number its commands in another order
+     * than the one it submits them in.  Completing by id instead leaves an
+     * earlier command with a higher id waiting for an unrelated later fence
+     * (forever, when the guest waits for it before submitting more), and
+     * completes a later command with a lower id before it has run.
+     *
+     * Commands sharing the id were merged into the one report, so the last
+     * of them is where the run ends.  A fence no queued command carries
+     * was retired with a later one already (its command went with that
+     * fence), and completes nothing.  virglrenderer narrows the ids to 32
+     * bits, so only their low halves are compared.
+     */
+    QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+        if (!virgl_fence_is_ring(cmd) &&
+            (uint32_t)cmd->cmd_hdr.fence_id == fence) {
+            last = cmd;
+        }
+    }
+    if (!last) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        /*
-         * the guest can end up emitting fences out of order
-         * so we should check all fenced cmds not just the first one.
-         */
-#if VIRGL_VERSION_MAJOR >= 1
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-            continue;
-        }
-#endif
-        if (cmd->cmd_hdr.fence_id > fence) {
+        bool done = cmd == last;
+
+        if (virgl_fence_is_ring(cmd)) {
             continue;
         }
         trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
@@ -1416,6 +1518,9 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
         g->inflight--;
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
             trace_virtio_gpu_dec_inflight_fences(g->inflight);
+        }
+        if (done) {
+            break;
         }
     }
 }
@@ -1460,7 +1565,7 @@ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g)
 #if VIRGL_CHECK_VERSION(1, 1, 2)
 static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 {
-    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq, oldest_first;
     struct virtio_gpu_virgl_context_fence *f;
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
@@ -1471,20 +1576,25 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 
     QSLIST_MOVE_ATOMIC(&async_fenceq, &gl->async_fenceq);
 
+    /*
+     * The fences were pushed at the head, so the list runs newest first;
+     * turn it around and complete them in the order they were reported.
+     */
+    QSLIST_INIT(&oldest_first);
     while (!QSLIST_EMPTY(&async_fenceq)) {
         f = QSLIST_FIRST(&async_fenceq);
-
         QSLIST_REMOVE_HEAD(&async_fenceq, next);
+        QSLIST_INSERT_HEAD(&oldest_first, f, next);
+    }
+
+    while (!QSLIST_EMPTY(&oldest_first)) {
+        f = QSLIST_FIRST(&oldest_first);
+
+        QSLIST_REMOVE_HEAD(&oldest_first, next);
 
         /*
-         * Delegate to the same completion logic the synchronous callbacks
-         * use: virgl_write_fence() completes only global (non-ring) fenced
-         * cmds and virgl_write_context_fence() only ring fences matching
-         * ctx/ring, each with per-cmd inflight accounting.  Upstream's BH
-         * matched more loosely (a context fence could complete a global
-         * fenced cmd with a numerically smaller id from an unrelated id
-         * space); global and per-context fence ids are separate counters
-         * here, so keep the strict matching.
+         * Context 0 and each ring number their fences on their own, so
+         * only complete the commands on the timeline that was reported.
          */
         if (f->ring_idx == UINT32_MAX) {
             virgl_write_fence(g, (uint32_t)f->fence_id);
@@ -1540,7 +1650,7 @@ virgl_create_context(void *opaque, int scanout_idx,
     qparams.major_ver = params->major_ver;
     qparams.minor_ver = params->minor_ver;
 
-    ctx = dpy_gl_ctx_create(g->parent_obj.scanout[scanout_idx].con, &qparams);
+    ctx = qemu_console_gl_ctx_create(g->parent_obj.scanout[scanout_idx].con, &qparams);
     return (virgl_renderer_gl_context)ctx;
 }
 
@@ -1549,7 +1659,7 @@ static void virgl_destroy_context(void *opaque, virgl_renderer_gl_context ctx)
     VirtIOGPU *g = opaque;
     QEMUGLContext qctx = (QEMUGLContext)ctx;
 
-    dpy_gl_ctx_destroy(g->parent_obj.scanout[0].con, qctx);
+    qemu_console_gl_ctx_destroy(g->parent_obj.scanout[0].con, qctx);
 }
 
 static int virgl_make_context_current(void *opaque, int scanout_idx,
@@ -1558,8 +1668,7 @@ static int virgl_make_context_current(void *opaque, int scanout_idx,
     VirtIOGPU *g = opaque;
     QEMUGLContext qctx = (QEMUGLContext)ctx;
 
-    return dpy_gl_ctx_make_current(g->parent_obj.scanout[scanout_idx].con,
-                                   qctx);
+    return qemu_console_gl_ctx_make_current(g->parent_obj.scanout[scanout_idx].con, qctx);
 }
 
 static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
@@ -1602,6 +1711,10 @@ static void virtio_gpu_fence_poll(void *opaque)
 {
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+
+    if (!virtio_gpu_virgl_update_render_state(g)) {
+        return;
+    }
 
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
@@ -1652,19 +1765,40 @@ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g)
     int i;
 
     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
-        dpy_gfx_replace_surface(g->parent_obj.scanout[i].con, NULL);
-        dpy_gl_scanout_disable(g->parent_obj.scanout[i].con);
+        virtio_gpu_disable_scanout(g, i);
     }
 }
 
-void virtio_gpu_virgl_reset(VirtIOGPU *g)
+static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
 {
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    struct virtio_gpu_simple_resource *res, *tmp;
+
+    /*
+     * Virgl blob resource unmapping can be suspended and
+     * deferred on unref, ensure that destruction is completed.
+     */
+    QTAILQ_FOREACH_SAFE(res, &g->reslist, next, tmp) {
+        virtio_gpu_virgl_resource_destroy(g, res, NULL);
+    }
+
+    if (!QTAILQ_EMPTY(&g->reslist)) {
+        return false;
+    }
+
     virgl_renderer_reset();
 
     virtio_gpu_virgl_reset_async_fences(g);
+
+    g_clear_pointer(&gl->cmdq_resume_bh, qemu_bh_delete);
+    g_clear_pointer(&gl->async_fence_bh, qemu_bh_delete);
+    g_clear_pointer(&gl->print_stats, timer_free);
+    g_clear_pointer(&gl->fence_poll, timer_free);
+
+    return true;
 }
 
-int virtio_gpu_virgl_init(VirtIOGPU *g)
+static int virtio_gpu_virgl_init(VirtIOGPU *g)
 {
     int ret;
     uint32_t flags = 0;
@@ -1691,14 +1825,31 @@ int virtio_gpu_virgl_init(VirtIOGPU *g)
     }
 #if VIRGL_VERSION_MAJOR >= 1
     if (virtio_gpu_venus_enabled(g->parent_obj.conf)) {
-        flags |= VIRGL_RENDERER_VENUS;
-        flags |= VIRGL_RENDERER_RENDER_SERVER;
+        flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+    }
+    if (virtio_gpu_drm_enabled(g->parent_obj.conf)) {
+        flags |= VIRGL_RENDERER_DRM;
+
+        if (!(flags & VIRGL_RENDERER_ASYNC_FENCE_CB)) {
+            /*
+             * Virglrenderer skips enabling DRM context support without
+             * enabled async-fence feature. VirtIO-GPU will initialize
+             * successfully, but DRM context won't be available in guest.
+             *
+             * For vrend async-fencing can be enabled only if EGL display
+             * is used. Vrend can't be disabled in QEMU, hence DRM implicitly
+             * requires EGL too.
+             *
+             * Async-fence was bugged in virglrenderer versions <= 1.1.1.
+             */
+            error_report("drm requires egl display and virglrenderer >= 1.2.0");
+            return -EINVAL;
+        }
     }
 #endif
-#ifdef VIRGL_RENDERER_NEPTUNE
+#ifdef HAVE_VIRGL_RENDERER_NEPTUNE
     if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
-        flags |= VIRGL_RENDERER_NEPTUNE;
-        flags |= VIRGL_RENDERER_RENDER_SERVER;
+        flags |= VIRGL_RENDERER_NEPTUNE | VIRGL_RENDERER_RENDER_SERVER;
     }
 #endif
 
@@ -1707,19 +1858,16 @@ int virtio_gpu_virgl_init(VirtIOGPU *g)
         /*
          * Async fencing needs no EGL on the render-server path: the proxy
          * retires fences on its own sync thread, fed by an eventfd/pipe the
-         * render worker writes per retire.  Upstream's qemu_egl_display gate
-         * above exists for vrend, whose async path does need EGL.  Without
-         * this, the only retire discovery for venus/neptune fences is the
-         * fence_poll timer below -- a 1 ms floor under every guest fence
-         * wait.
+         * render worker writes per retire.  The qemu_egl_display gate above
+         * exists for vrend, whose async path does need EGL.  Without this,
+         * the only retire discovery for venus/neptune fences is the
+         * fence_poll timer -- a 1 ms floor under every guest fence wait.
          */
         virtio_gpu_3d_cbs.write_fence         = virgl_write_async_fence;
         virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
         flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
         flags |= VIRGL_RENDERER_THREAD_SYNC;
         gl->async_fence_enabled = true;
-        fprintf(stderr, "virtio-gpu: async fence delivery enabled "
-                "(render-server proxy)\n");
     }
 #endif
 
@@ -1754,6 +1902,35 @@ int virtio_gpu_virgl_init(VirtIOGPU *g)
     return 0;
 }
 
+bool virtio_gpu_virgl_update_render_state(VirtIOGPU *g)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+
+    switch (gl->renderer_state) {
+    case RS_RESET:
+        virgl_renderer_force_ctx_0();
+
+        if (!virtio_gpu_virgl_reset(g)) {
+            return false;
+        }
+        /* fallthrough */
+    case RS_START:
+        if (virtio_gpu_virgl_init(g)) {
+            gl->renderer_state = RS_INIT_FAILED;
+            return false;
+        }
+
+        gl->renderer_state = RS_INITED;
+        break;
+    case RS_INIT_FAILED:
+        return false;
+    case RS_INITED:
+        break;
+    }
+
+    return true;
+}
+
 static void virtio_gpu_virgl_add_capset(GArray *capset_ids, uint32_t capset_id)
 {
     g_array_append_val(capset_ids, capset_id);
@@ -1785,7 +1962,16 @@ GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g)
         }
     }
 
-#ifdef VIRGL_RENDERER_NEPTUNE
+    if (virtio_gpu_drm_enabled(g->parent_obj.conf)) {
+        virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_DRM,
+                                   &capset_max_ver,
+                                   &capset_max_size);
+        if (capset_max_size) {
+            virtio_gpu_virgl_add_capset(capset_ids, VIRTIO_GPU_CAPSET_DRM);
+        }
+    }
+
+#ifdef HAVE_VIRGL_RENDERER_NEPTUNE
     if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
         virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_NEPTUNE,
                                    &capset_max_ver,

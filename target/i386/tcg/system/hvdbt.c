@@ -1,6 +1,6 @@
 /*
  * Derived from VirtualIntelMac 2.2 (commit 2861da9e26, Source/vendor/qemu,
- * MIT; the vendored QEMU is GPL-2.0-or-later). Ported to the QEMU 10.0 tree:
+ * MIT; the vendored QEMU is GPL-2.0-or-later). Adapted to this tree:
  * only API names/headers differ from the source.
  *
  * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
@@ -29,17 +29,18 @@
 #include "exec/target_page.h"
 #include "exec/tb-flush.h"
 #include "exec/translation-block.h"
-#include "hw/boards.h"
+#include "hw/core/boards.h"
 #include "hw/core/cpu.h"
 #include "system/reset.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
 #include "hw/i386/x86.h"
-#include "exec/address-spaces.h"
+#include "system/address-spaces.h"
 #include "system/cpu-timers.h"
 #include "system/cpus.h"
-#include "exec/memory.h"
-#include "exec/ram_addr.h"
+#include "system/memory.h"
+#include "system/ram_addr.h"
+#include "system/physmem.h"
 #include "system/runstate.h"
 #include "system/tcg.h"
 #include "ui/console.h"
@@ -47,23 +48,6 @@
 #include "engine_api.h"
 #include "compat_segments.h"
 #include "hvdbt-write-span.h"
-
-/* QEMU 10.0 has no cpu_test_interrupt()/cpu_single_stepping(). */
-static inline bool cpu_test_interrupt(const CPUState *cpu, int mask)
-{
-    return qatomic_load_acquire(&cpu->interrupt_request) & mask;
-}
-
-static inline bool cpu_single_stepping(const CPUState *cpu)
-{
-    return cpu->singlestep_enabled & SSTEP_ENABLE;
-}
-
-/* In QEMU 10.0 X86CPU.apic_state is a DeviceState *, not an APICCommonState *. */
-static inline APICCommonState *hvdbt_apic(X86CPU *cpu)
-{
-    return cpu->apic_state ? APIC_COMMON(cpu->apic_state) : NULL;
-}
 
 #define HIGH_RAM (1ULL << 32)
 /* What the monitor's CR4_OK allows. */
@@ -157,7 +141,7 @@ static void hvdbt_direct_del(MemoryListener *listener, MemoryRegionSection *sect
 static void hvdbt_direct_sync(MemoryListener *listener, MemoryRegionSection *section)
 {
     if (hvdbt_direct_section(section)) {
-        cpu_physical_memory_set_dirty_range(memory_region_get_ram_addr(section->mr), int128_get64(section->size),
+        physical_memory_set_dirty_range(memory_region_get_ram_addr(section->mr), int128_get64(section->size),
                                         1 << DIRTY_MEMORY_VGA);
     }
 }
@@ -354,7 +338,7 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
 static void hvdbt_apic_icr(void *opaque, uint64_t icr)
 {
     CPUState *cs = opaque;
-    APICCommonState *apic = hvdbt_apic(X86_CPU(cs));
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     bql_lock();
     apic->icr[1] = icr >> 32;
@@ -433,7 +417,7 @@ static void hvdbt_put_state(CPUState *cs)
     engine_get_state(HV(cs)->engine, &s);
     memcpy(s.gpr, env->regs, sizeof s.gpr);
     {
-        APICCommonState *apic = hvdbt_apic(X86_CPU(cs));
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
         bool mapped = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !(apic->apicbase & MSR_IA32_APICBASE_EXTD);
         s.hybrid_apic_page = mapped ? apic->apicbase & MSR_IA32_APICBASE_BASE : 0;
         s.hybrid_icr_lo = apic ? apic->icr[0] : 0;
@@ -516,9 +500,9 @@ static void hvdbt_get_state(CPUState *cs)
 
     engine_get_state(HV(cs)->engine, &s);
     memcpy(env->regs, s.gpr, sizeof s.gpr);
-    if (hvdbt_apic(X86_CPU(cs))) { /* TCG may be the one to read them next, or to finish an IPI begun here */
-        hvdbt_apic(X86_CPU(cs))->icr[0] = s.hybrid_icr_lo;
-        hvdbt_apic(X86_CPU(cs))->icr[1] = s.hybrid_icr_hi;
+    if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
+        X86_CPU(cs)->apic_state->icr[0] = s.hybrid_icr_lo;
+        X86_CPU(cs)->apic_state->icr[1] = s.hybrid_icr_hi;
     }
     env->eip = s.rip;
     env->eflags = s.rflags; /* cpu_exec_enter splits it again */
@@ -623,14 +607,15 @@ static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
 static void hvdbt_protect_written(HvCpu *cpu)
 {
     if (cpu->protect_all) {
-        cpu_physical_memory_test_and_clear_dirty(hv.ram_base, hv.ram_bytes, DIRTY_MEMORY_CODE);
+        physical_memory_test_and_clear_dirty(hv.ram_base, hv.ram_bytes,
+                                             DIRTY_MEMORY_CODE, NULL);
     } else if (cpu->written.pending) {
         RAMDirtyRange ranges[4];
         for (unsigned i = 0; i < cpu->written.count; i++) {
             ranges[i].start = cpu->written.ranges[i].first;
             ranges[i].length = cpu->written.ranges[i].last - ranges[i].start + TARGET_PAGE_SIZE;
         }
-        cpu_physical_memory_test_and_clear_dirty_ranges(ranges, cpu->written.count,
+        physical_memory_test_and_clear_dirty_ranges(ranges, cpu->written.count,
                                                     DIRTY_MEMORY_CODE);
     }
     cpu->protect_all = false;
@@ -1056,7 +1041,7 @@ static void hvdbt_stall_report(CPUState *cs, run_on_cpu_data unused)
 {
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
-    APICCommonState *apic = hvdbt_apic(cpu);
+    APICCommonState *apic = cpu->apic_state;
     char text[2048];
 
     qatomic_set(&HV(cs)->dump_done, true);
@@ -1094,7 +1079,7 @@ static void hvdbt_screen_bh(void *opaque)
     if (!con) {
         return;
     }
-    graphic_hw_update(con);
+    qemu_console_hw_update(con);
     surface = qemu_console_surface(con);
     if (!surface) {
         return;

@@ -13,12 +13,12 @@
  * A receive thread (VIMSurfaceFrameReceive, vim-display-surface-message.h,
  * MIT, from VIM) enforces VIMDisplayConnection's generation/ticket order and
  * hands the newest frame to the main loop, where it is wrapped as an
- * MTLTexture and shown through dpy_gl_scanout_texture() + dpy_gl_update()
+ * MTLTexture and shown through qemu_console_gl_scanout_texture() + qemu_console_gl_update()
  * (SPICE: ui/spice-display-metal.m blits it into UTM's shared IOSurface).
  *
  * Frame lifetime: the sender recycles a surface once its release reply
  * arrives, so a frame is released only after nothing reads it. The listeners
- * read a scanout texture only in the draw issued by dpy_gl_update(), and
+ * read a scanout texture only in the draw issued by qemu_console_gl_update(), and
  * that draw holds the console's GL block until it completed. A new frame is
  * therefore presented only while the console is not blocked, and the frame it
  * supersedes is released when the console tells us its scanout is replaced
@@ -172,7 +172,7 @@ static void gpu_present_bh(void *opaque)
     if (!f) {
         return;
     }
-    if (!console_has_gl(g->con)) {
+    if (!qemu_console_has_gl(g->con)) {
         warn_report_once("vmware-svga: GPU frame skipped: the display has no GL");
         gpu_frame_release(f, VIMSurfaceSkipped);
         return;
@@ -204,14 +204,14 @@ static void gpu_present_bh(void *opaque)
      * scanout, which also passes backing_y_0_top=false. This replaces the
      * console's previous scanout, whose cleanup releases the previous frame.
      */
-    dpy_gl_scanout_texture(g->con, 0, false, w, h, 0, 0, w, h,
+    qemu_console_gl_scanout_texture(g->con, 0, false, w, h, 0, 0, w, h,
                            native, gpu_scanout_cleanup);
     g->current = f;
     if (!g->first_frame_logged) {
         g->first_frame_logged = true;
         info_report("vmware-svga: first GPU frame presented (%ux%u)", w, h);
     }
-    dpy_gl_update(g->con, 0, 0, w, h);
+    qemu_console_gl_update(g->con, 0, 0, w, h);
     g->last_present_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 }
 
@@ -267,7 +267,7 @@ void vmsvga_gpu_display_free(VMSVGAGpuDisplay *g)
          * the cleanup callback releases the frame (it needs gpu_display). */
         GpuFrame *f = g->current;
         g->current = NULL;
-        dpy_gl_scanout_disable(g->con);
+        qemu_console_gl_scanout_disable(g->con);
         gpu_frame_release(f, VIMSurfaceGPUCompleted);
     }
     qemu_mutex_destroy(&g->lock);
@@ -301,7 +301,7 @@ mach_port_t vmsvga_gpu_display_port(void)
     g_mutex_lock(&gpu_display_lock);
     VMSVGAGpuDisplay *g = gpu_display;
     /* IOSurfaces are only worth sending when a listener can show them. */
-    if (g && !qatomic_read(&g->stopping) && console_has_gl(g->con)) {
+    if (g && !qatomic_read(&g->stopping) && qemu_console_has_gl(g->con)) {
         if (!g->thread_started) {
             qemu_thread_create(&g->thread, "vmsvga-display",
                                gpu_receive_thread, g, QEMU_THREAD_JOINABLE);

@@ -25,7 +25,7 @@
 /*
  * PassthroughOpenGL bridge (opt-in, passthrough-opengl-bridge=on) ported as-is
  * from nfzerox/VirtualIntelMacOnAppleSilicon @979c3a24 (Source/vendor/qemu,
- * GPL-2.0-or-later), with QEMU 11.1 -> 10.0 API renames only.
+ * GPL-2.0-or-later).
  */
 
 #include "qemu/osdep.h"
@@ -35,10 +35,10 @@
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "system/system.h"
-#include "hw/loader.h"
+#include "hw/core/loader.h"
 #include "trace.h"
 #include "hw/pci/pci_device.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "ui/console.h"
@@ -599,9 +599,9 @@ static void vmsvga_gpu_to_software(struct vmsvga_state_s *s)
                    surface_data(old) + y * surface_stride(old), row);
         }
     }
-    dpy_gl_scanout_disable(s->vga.con);
-    dpy_gfx_replace_surface(s->vga.con, surface);
-    dpy_gfx_update_full(s->vga.con);
+    qemu_console_gl_scanout_disable(s->vga.con);
+    qemu_console_set_surface(s->vga.con, surface);
+    qemu_console_update_full(s->vga.con);
 }
 #endif
 
@@ -632,7 +632,7 @@ static void vmsvga_gfx_update(struct vmsvga_state_s *s,
         return; /* the switch already published the full surface */
     }
 #endif
-    dpy_gfx_update(s->vga.con, x, y, w, h);
+    qemu_console_update(s->vga.con, x, y, w, h);
 }
 
 static inline void vmsvga_update_rect(struct vmsvga_state_s *s,
@@ -852,7 +852,7 @@ static inline void vmsvga_cursor_define(struct vmsvga_state_s *s,
         qc = cursor_builtin_left_ptr();
     }
 
-    dpy_cursor_define(s->vga.con, qc);
+    qemu_console_set_cursor(s->vga.con, qc);
     cursor_unref(qc);
 }
 #endif
@@ -879,8 +879,10 @@ static inline int vmsvga_fifo_length(struct vmsvga_state_s *s)
     }
     if (s->fifo_max > SVGA_FIFO_SIZE ||
         s->fifo_min >= SVGA_FIFO_SIZE ||
-        s->fifo_stop >= SVGA_FIFO_SIZE ||
-        s->fifo_next >= SVGA_FIFO_SIZE) {
+        s->fifo_stop < s->fifo_min ||
+        s->fifo_stop >= s->fifo_max ||
+        s->fifo_next < s->fifo_min ||
+        s->fifo_next >= s->fifo_max) {
         return 0;
     }
     if (s->fifo_max < s->fifo_min + 10 * KiB) {
@@ -896,7 +898,10 @@ static inline int vmsvga_fifo_length(struct vmsvga_state_s *s)
 
 static inline uint32_t vmsvga_fifo_read_raw(struct vmsvga_state_s *s)
 {
-    uint32_t cmd = s->fifo[s->fifo_stop >> 2];
+    uint32_t cmd;
+
+    assert(s->fifo_stop < SVGA_FIFO_SIZE);
+    cmd = s->fifo[s->fifo_stop >> 2];
 
     s->fifo_stop += 4;
     if (s->fifo_stop >= s->fifo_max) {
@@ -916,7 +921,7 @@ static void vmsvga_fifo_run(struct vmsvga_state_s *s, bool framebuffer_valid)
     uint32_t cmd, colour;
     int args, len, maxloop = 1024;
     int x, y, dx, dy, width, height;
-    struct vmsvga_cursor_definition_s cursor;
+    QEMU_UNINITIALIZED struct vmsvga_cursor_definition_s cursor;
     uint32_t cmd_start;
 
     len = vmsvga_fifo_length(s);
@@ -1062,7 +1067,7 @@ static void vmsvga_fifo_run(struct vmsvga_state_s *s, bool framebuffer_valid)
                 for (int i = 0; i < args; i++) {
                     qc->data[i] = vmsvga_fifo_read(s);
                 }
-                dpy_cursor_define(s->vga.con, qc);
+                qemu_console_set_cursor(s->vga.con, qc);
                 cursor_unref(qc);
             }
             break;
@@ -1456,7 +1461,7 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
              * would switch the guest to that size on every boot, over the
              * resolution saved in its Displays preferences.
              */
-            QemuUIInfo info = *dpy_get_ui_info(s->vga.con);
+            QemuUIInfo info = *qemu_console_get_ui_info(s->vga.con);
             if (s->ui_info_seen && info.width >= 800 && info.height >= 600) {
                 vmsvga_panel_from_ui_info(s, &info);
             } else if (s->host_panel_width && vmsvga_host_panel_is_native(s)) {
@@ -1592,7 +1597,7 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
         s->cursor.on &= (value != SVGA_CURSOR_ON_HIDE);
 #ifdef HW_MOUSE_ACCEL
         if (value <= SVGA_CURSOR_ON_SHOW) {
-            dpy_mouse_set(s->vga.con, s->cursor.x, s->cursor.y, s->cursor.on);
+            qemu_console_set_mouse(s->vga.con, s->cursor.x, s->cursor.y, s->cursor.on);
         }
 #endif
         break;
@@ -1692,10 +1697,10 @@ static inline bool vmsvga_check_size(struct vmsvga_state_s *s)
          * software surface, and the next GPU frame takes the console back
          * (its cleanup callback releases the current frame). */
         if (vmsvga_gpu_display_active(s->gpu_display)) {
-            dpy_gl_scanout_disable(s->vga.con);
+            qemu_console_gl_scanout_disable(s->vga.con);
         }
 #endif
-        dpy_gfx_replace_surface(s->vga.con, surface);
+        qemu_console_set_surface(s->vga.con, surface);
         s->scanout_pitch = stride;
         s->invalidated = 1;
     }
@@ -1714,8 +1719,7 @@ static bool vmsvga_update_display(void *opaque)
 #ifdef VMSVGA_GPU_DISPLAY
         vmsvga_gpu_to_software(s); /* back to VGA: not the guest's GPU frames */
 #endif
-        s->vga.hw_ops->gfx_update(&s->vga);
-        return true;
+        return s->vga.hw_ops->gfx_update(&s->vga);
     }
 
     if (!vmsvga_check_size(s)) {
@@ -1818,6 +1822,11 @@ static int vmsvga_post_load(void *opaque, int version_id)
 {
     struct vmsvga_state_s *s = opaque;
 
+    if (s->new_width < 0 || s->new_width > SVGA_MAX_WIDTH ||
+        s->new_height < 0 || s->new_height > SVGA_MAX_HEIGHT) {
+        return -1;
+    }
+
     s->invalidated = 1;
     s->mode_switch_pending = false;
     vmsvga_release_old_mode(s);
@@ -1834,7 +1843,7 @@ static const VMStateDescription vmstate_vmware_vga_internal = {
     .minimum_version_id = 0,
     .post_load = vmsvga_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_INT32_EQUAL(new_depth, struct vmsvga_state_s, NULL),
+        VMSTATE_INT32_EQUAL(new_depth, struct vmsvga_state_s),
         VMSTATE_INT32(enable, struct vmsvga_state_s),
         VMSTATE_INT32(config, struct vmsvga_state_s),
         VMSTATE_INT32(cursor.id, struct vmsvga_state_s),
@@ -1907,7 +1916,7 @@ static void vmsvga_panel_from_ui_info(struct vmsvga_state_s *s, QemuUIInfo *info
     uint32_t width = info->width, height = info->height, scale = 1;
 
     /* VirtualIntelMac's app sends the window's backing scale (logical_scale);
-     * QEMU 10.0's QemuUIInfo has none. A HiDPI panel (ui-scale 2, hidpi on)
+     * QEMU's QemuUIInfo has none. A HiDPI panel (ui-scale 2, hidpi on)
      * means a Retina host window sending backing pixels: keep 2x, as VIM does,
      * so the guest display agent selects the 2x mode. Even sizes only. */
     if (s->legacy_panel_scale == 2 || s->host_panel_scale == 2) {
@@ -1918,15 +1927,19 @@ static void vmsvga_panel_from_ui_info(struct vmsvga_state_s *s, QemuUIInfo *info
     vmsvga_request_panel(s, width, height, scale);
 }
 
-/* QEMU 10.0: gfx_update returns void (11.1: bool). */
-static void vmsvga_update_display_void(void *opaque)
+/*
+ * gfx_update's result says whether the update completed synchronously, which
+ * it always did; vmsvga_update_display()'s says whether the mode is valid.
+ */
+static bool vmsvga_console_update(void *opaque)
 {
     vmsvga_update_display(opaque);
+    return true;
 }
 
 static const GraphicHwOps vmsvga_ops = {
     .invalidate  = vmsvga_invalidate_display,
-    .gfx_update  = vmsvga_update_display_void,
+    .gfx_update  = vmsvga_console_update,
     .text_update = vmsvga_text_update,
     .ui_info     = vmsvga_ui_info,
 };
@@ -1943,7 +1956,7 @@ static void vmsvga_gl_block(void *opaque, bool block)
  * bookkeeping is otherwise as before. */
 static const GraphicHwOps vmsvga_gpu_ops = {
     .invalidate  = vmsvga_invalidate_display,
-    .gfx_update  = vmsvga_update_display_void,
+    .gfx_update  = vmsvga_console_update,
     .text_update = vmsvga_text_update,
     .ui_info     = vmsvga_ui_info,
     .gl_block    = vmsvga_gl_block,
@@ -2033,7 +2046,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
     s->legacy_event_scanout = s->passthrough_opengl_bridge &&
         g_strcmp0(getenv("VIM_DISPLAY_EVENT_DRIVEN"), "1") == 0;
     s->scratch_size = SVGA_SCRATCH_SIZE;
-    s->scratch = g_malloc(s->scratch_size * 4);
+    s->scratch = g_new0(uint32_t, s->scratch_size);
 
     const GraphicHwOps *ops = &vmsvga_ops;
 #ifdef VMSVGA_GPU_DISPLAY
@@ -2047,7 +2060,7 @@ static void vmsvga_init(DeviceState *dev, struct vmsvga_state_s *s,
         ops = &vmsvga_gpu_ops;
     }
 #endif
-    s->vga.con = graphic_console_init(dev, 0, ops, s);
+    s->vga.con = qemu_graphic_console_create(dev, 0, ops, s);
 #ifdef VMSVGA_GPU_DISPLAY
     if (gpu_display && (s->gpu_display = vmsvga_gpu_display_new(s->vga.con))) {
         char address[32];
@@ -2278,8 +2291,6 @@ static const Property vga_vmware_properties[] = {
                      chip.legacy_panel_hidpi, true),
     DEFINE_PROP_UINT32("vgamem_mb", struct pci_vmsvga_state_s,
                        chip.vga.vram_size_mb, 16),
-    DEFINE_PROP_BOOL("global-vmstate", struct pci_vmsvga_state_s,
-                     chip.vga.global_vmstate, false),
 #ifdef VMSVGA_GPU_DISPLAY
     /* Software updates show again after this long without GPU frames
      * (captured fullscreen GL, login); 0 keeps VirtualIntelMac's latch. */
@@ -2291,7 +2302,7 @@ static const Property vga_vmware_properties[] = {
 #endif
 };
 
-static void vmsvga_class_init(ObjectClass *klass, void *data)
+static void vmsvga_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
