@@ -1,0 +1,23 @@
+name: PPC guest benchmark
+on:
+  push:
+    branches: [ ppc-speed ]
+    paths: [ tests/ppc-vmx/darwin-bench.c, .github/workflows/ppc-bench.yml ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ghcr.io/variantxyz/gcc-powerpc-apple-darwin8:build-gcc-14.2-MacOSXSDK10.4u
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/ppc-vmx
+      - run: |
+          mkdir out
+          powerpc-apple-darwin8-gcc -mmacosx-version-min=10.4 -isysroot /usr/local/MacOSX10.4u.sdk \
+            -O2 -fno-tree-vectorize -maltivec -mcpu=7450 -static-libgcc tests/ppc-vmx/darwin-bench.c -o out/vbench
+          file out/vbench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vbench
+          path: out
