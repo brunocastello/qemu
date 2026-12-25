@@ -971,8 +971,9 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * aligned run of 1 << P pages, which covers every bucket: clearing it
      * page by page would empty the whole cache, only more slowly.
      */
-    if (d.len >= (TARGET_PAGE_SIZE * 2 * (TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE))) {
-    if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+    if (flush_all ||
+        d.len >= (TARGET_PAGE_SIZE * 2 *
+                  (TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE))) {
         tcg_flush_jmp_cache(cpu);
         return;
     }
