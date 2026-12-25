@@ -1,0 +1,90 @@
+name: Build qemu-system-ppc with the R100 (macOS arm64, self-contained)
+on:
+  workflow_dispatch:
+    inputs:
+      runner: { description: 'runner label', default: 'xcode-27' }
+  push:
+    branches: [port-11.2]
+    paths-ignore:
+      - 'roms/openbios-ati-r100/**'
+      - '.github/workflows/build-openbios-r100.yml'
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Dependencies
+        run: |
+          brew install ninja pkgconf glib pixman libslirp shaderc spirv-cross glslang vulkan-headers vulkan-loader molten-vk dylibbundler spice-protocol spice-server
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q distlib tomli
+      - name: Rebuild qemu_vga_hwc.ndrv (Radeon NDRV) from roms/ndrv-hwcursor
+        run: |
+          python3 -I roms/ndrv-hwcursor/build.py roms/ndrv-hwcursor/qemu_vga.orig.ndrv /tmp/qemu_vga_hwc.ndrv
+          cmp /tmp/qemu_vga_hwc.ndrv pc-bios/qemu_vga_hwc.ndrv && echo "pc-bios copy is current" || echo "pc-bios copy differs: using the rebuilt NDRV"
+          cp /tmp/qemu_vga_hwc.ndrv pc-bios/qemu_vga_hwc.ndrv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu_vga_hwc.ndrv
+          path: pc-bios/qemu_vga_hwc.ndrv
+      - name: Configure and build
+        run: |
+          mkdir build && cd build
+          ../configure --python=/tmp/venv/bin/python3 --target-list=ppc-softmmu,ppc64-softmmu \
+            --disable-docs --disable-sdl --disable-werror -Doptimization=2 --enable-spice --disable-dbus-display --disable-opengl
+          ninja -k 0 qemu-system-ppc qemu-system-ppc64 qemu-img
+      - name: Bundle Homebrew dylibs next to the binary
+        run: |
+          mkdir -p dist/lib
+          cp build/qemu-system-ppc build/qemu-system-ppc64 build/qemu-img dist/
+          dylibbundler -of -b -x dist/qemu-system-ppc -x dist/qemu-system-ppc64 -x dist/qemu-img -d dist/lib -p @executable_path/lib/
+          # dylibbundler adds @executable_path/lib/ once per bundled dylib; dyld refuses duplicates
+          for f in dist/qemu-system-ppc dist/qemu-system-ppc64 dist/qemu-img dist/lib/*.dylib; do
+            while [ "$(otool -l "$f" | grep -c 'path @executable_path/lib/')" -gt 1 ]; do
+              install_name_tool -delete_rpath @executable_path/lib/ "$f"; done; done
+          # MoltenVK ICD is loaded at runtime by the Vulkan loader; ship it too
+          cp "$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" dist/lib/ || true
+          cp -R pc-bios dist/pc-bios
+          for f in dist/qemu-system-ppc dist/qemu-system-ppc64 dist/qemu-img dist/lib/*.dylib; do codesign -f -s - "$f"; done
+          otool -L dist/qemu-system-ppc | grep -v -E "@executable_path|/usr/lib|/System" && echo "UNBUNDLED DEPS ABOVE" || echo "all deps bundled"
+          tar -czf qemu-ppc-r100-macos-arm64.tgz -C dist .
+      - name: Smoke test (realize the R100, read host GL status, plain mac99 still starts)
+        run: |
+          set -x
+          # the card must not add a link-time OpenGL dependency
+          otool -L dist/qemu-system-ppc | grep -i "OpenGL.framework" && { echo "OpenGL linked"; exit 1; } || true
+          Q="dist/qemu-system-ppc -L dist/pc-bios -M mac99,via=cuda -cpu 7400 -m 256 -display none -monitor none -serial none -nic none -S -qmp stdio"
+          out=$( ( printf '{"execute":"qmp_capabilities"}\n'; sleep 1
+                   printf '{"execute":"qom-get","arguments":{"path":"/machine/peripheral/ati0","property":"x-gl-renderer"}}\n'; sleep 1
+                   printf '{"execute":"qom-get","arguments":{"path":"/machine/peripheral/ati0","property":"x-accel-stats"}}\n'; sleep 1
+                   printf '{"execute":"quit"}\n'; sleep 1 ) | \
+                 perl -e 'alarm 60; exec @ARGV' $Q -vga none -device ati-vga,id=ati0,model=r100,vgamem_mb=32,romfile=,guest_hwcursor=on 2>&1 || true )
+          echo "$out"
+          echo "$out" | grep -q '"return": "ops2d=' || { echo "R100 did not realize"; exit 1; }
+          out=$( ( printf '{"execute":"qmp_capabilities"}\n'; sleep 1
+                   printf '{"execute":"query-status"}\n'; sleep 1
+                   printf '{"execute":"quit"}\n'; sleep 1 ) | perl -e 'alarm 60; exec @ARGV' $Q 2>&1 || true )
+          echo "$out"
+          echo "$out" | grep -q '"status": "prelaunch"' || { echo "plain mac99 failed"; exit 1; }
+          # the 64-bit mac99 with a 970FX (the G5 work) starts too
+          out=$( ( printf '{"execute":"qmp_capabilities"}\n'; sleep 1
+                   printf '{"execute":"query-status"}\n'; sleep 1
+                   printf '{"execute":"quit"}\n'; sleep 1 ) | perl -e 'alarm 60; exec @ARGV' \
+                 dist/qemu-system-ppc64 -L dist/pc-bios -M mac99,via=pmu -cpu 970fx -m 1024 -display none \
+                 -monitor none -serial none -nic none -S -qmp stdio 2>&1 || true )
+          echo "$out"
+          echo "$out" | grep -q '"status": "prelaunch"' || { echo "mac99 970fx failed"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-ppc-r100-macos-arm64
+          path: qemu-ppc-r100-macos-arm64.tgz
+      - name: Accuracy of the inline FP and AltiVec code (bare-metal test, helpers against inline)
+        run: |
+          brew install llvm lld
+          rc=0
+          for q in dist/qemu-system-ppc dist/qemu-system-ppc64; do
+            for m in "" --vmxdiff --fpdiff; do
+              echo "== $q $m"; python3 -I tests/ppc-vmx/run.py $m "$PWD/$q" || rc=1
+            done
+          done
+          exit $rc
