@@ -539,14 +539,9 @@ static const uint8_t qemu_tablet_hid_report_descriptor[] = {
 };
 
 /*
- * VirtualIntelMac's tablet (extra-controls): five buttons, so the side and
- * extra buttons reach the guest, and a horizontal wheel after the vertical
- * one. Offsets into qemu_tablet_hid_report_descriptor of the button usage
- * maximum, button count and padding size.
+ * VirtualIntelMac's tablet (extra-controls): a horizontal wheel after the
+ * vertical one. Its five buttons are in the standard descriptor already.
  */
-enum { TABLET_RD_BUTTON_MAX = 15, TABLET_RD_BUTTON_COUNT = 21,
-       TABLET_RD_BUTTON_PAD = 29 };
-
 static const uint8_t qemu_tablet_hid_pan[] = {
     0x05, 0x0c,		/*     Usage Page (Consumer) */
     0x0a, 0x38, 0x02,	/*     Usage (AC Pan) */
@@ -808,11 +803,6 @@ static void usb_tablet_build_desc(USBHIDState *s)
     /* everything up to the two End Collections */
     memcpy(rd, qemu_tablet_hid_report_descriptor, l);
     if (s->extra_controls) {
-        assert(rd[TABLET_RD_BUTTON_MAX] == 3 && rd[TABLET_RD_BUTTON_COUNT] == 3 &&
-               rd[TABLET_RD_BUTTON_PAD] == 5);
-        rd[TABLET_RD_BUTTON_MAX] = 5;
-        rd[TABLET_RD_BUTTON_COUNT] = 5;
-        rd[TABLET_RD_BUTTON_PAD] = 3;
         memcpy(rd + l, qemu_tablet_hid_pan, sizeof(qemu_tablet_hid_pan));
         l += sizeof(qemu_tablet_hid_pan);
     }
