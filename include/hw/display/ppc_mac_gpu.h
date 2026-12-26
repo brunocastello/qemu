@@ -765,6 +765,7 @@ struct PPCMacGPUState {
      * it would actually differ (see ppc_mac_gpu_display_update). */
     uint32_t surface_width, surface_height, surface_stride;
     void *surface_data;
+    bool blank_shown;           /* the window has the black of a sleeping display */
     uint32_t shadow_buf_size;
 
     /* Dirty-region scanout (see ppc_mac_gpu_display_update): the VRAM dirty

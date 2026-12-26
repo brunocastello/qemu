@@ -1951,6 +1951,30 @@ static bool ppc_mac_gpu_display_update(void *opaque)
     uint32_t bpp_bytes = (s->disp.bpp + 7) / 8;
 
     /*
+     * Display sleep: qemu_vga.ndrv blanks the screen the VGA way, by clearing
+     * the palette address source bit of the attribute index.  Show black until
+     * the driver sets it again.  Zero is the reset value, not a request.
+     */
+    if (s->regs.vga_ar_index && !(s->regs.vga_ar_index & 0x20)) {
+        if (!s->blank_shown || mode_changed) {
+            DisplaySurface *ds = qemu_create_displaysurface(width, height);
+
+            memset(surface_data(ds), 0,
+                   (size_t)surface_stride(ds) * surface_height(ds));
+            qemu_console_set_surface(s->con, ds);
+            qemu_console_update_full(s->con);
+            qemu_console_set_mouse(s->con, 0, 0, false);
+            s->blank_shown = true;
+        }
+        return true;
+    }
+    if (s->blank_shown) {
+        s->blank_shown = false;
+        mode_changed = true;            /* build the picture's surface again */
+        ppc_mac_gpu_hwc_move(s);
+    }
+
+    /*
      * 15/16bpp (games switch the display to "thousands of colours"): the
      * Cocoa front end only understands 32bpp little-endian surfaces, so
      * expand the big-endian ARGB1555 / RGB565 scanout into the shadow buffer.
@@ -3983,17 +4007,6 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             td->bound = false;
             pkt.uniforms.tex_info[t][0] = 0;
             continue;
-        }
-        /*
-         * 32-bit texels decode in the shader (tex_info.y): reversed for
-         * no TXO swap, as is for a 32-bit swap, which is right for VRAM.
-         * GART textures with a 32-bit swap read reversed as well (Leopard
-         * draws list selections from one: as is, the blue highlight came
-         * out purple), while unswapped ones (Aqua buttons) decode as in
-         * VRAM.  Measured on Leopard; 16-bit swaps unchanged.
-         */
-        if (td->kind == R300_TEXK_RGBA8 && (td->endian & 3) == 2) {
-            pkt.uniforms.tex_info[t][1] = 1;
         }
         static bool said;
         if (!said) {

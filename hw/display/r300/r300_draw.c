@@ -765,8 +765,16 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
             t->kind = R300_TEXK_CONVERT16; bpp = 2;
             break;
         case 0xC:                       /* W8Z8Y8X8 */
-            /* VRAM holds the guest CPU's big-endian words (see r300_tex). */
-            t->kind = R300_TEXK_RGBA8; bpp = 4; decode = (off & 3) == 0;
+            /*
+             * VRAM holds the guest CPU's big-endian words (see r300_tex), so
+             * the card's view of a texel is the bytes reversed.  A 32-bit
+             * TXO swap changes nothing here: it acts on what comes from
+             * system memory, whose texels are already in the CPU's order,
+             * and is ignored on the card's own memory.  Mac OS X reads
+             * pixels back both ways (swap 0 through AGP, swap 2 through the
+             * PCI GART) and expects the same bytes from both.
+             */
+            t->kind = R300_TEXK_RGBA8; bpp = 4; decode = (off & 1) == 0;
             break;
         /* The card hands the shader DXT1 texels as B,G,R,A and DXT3/5 as
          * A,B,G,R (Tiger's swizzles R=Z,G=Y,B=X and R=W,G=Z,B=Y,A=X);
