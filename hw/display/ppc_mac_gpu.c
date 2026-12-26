@@ -3980,17 +3980,6 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
             pkt.uniforms.tex_info[t][0] = 0;
             continue;
         }
-        /*
-         * 32-bit texels decode in the shader (tex_info.y): reversed for
-         * no TXO swap, as is for a 32-bit swap, which is right for VRAM.
-         * GART textures with a 32-bit swap read reversed as well (Leopard
-         * draws list selections from one: as is, the blue highlight came
-         * out purple), while unswapped ones (Aqua buttons) decode as in
-         * VRAM.  Measured on Leopard; 16-bit swaps unchanged.
-         */
-        if (td->kind == R300_TEXK_RGBA8 && (td->endian & 3) == 2) {
-            pkt.uniforms.tex_info[t][1] = 1;
-        }
         static bool said;
         if (!said) {
             said = true;
