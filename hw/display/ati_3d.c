@@ -2737,23 +2737,41 @@ static unsigned expand_prim(unsigned type, const ATIVertex *in, unsigned n,
     case 15: *glprim = 0x0006; *out = (ATIVertex *)in; return n; /* polygon */
     case 8:
         /*
-         * Rect list: three corners in order around the rectangle, as
-         * xf86-video-ati and Mac OS 9's ATI driver send them; the fourth
-         * completes the parallelogram opposite v1: v3 = v0 + v2 - v1.
+         * Rect list: three corners of an axis-aligned rectangle; the fourth
+         * completes it opposite the right-angle corner c (the vertex that
+         * shares x with one of the others and y with the other):
+         * v3 = va + vb - vc.  Drivers differ in which corner comes first
+         * (xf86-video-ati: TL, BL, BR; the depth clear of Mac OS 9's ATI
+         * OpenGL driver: TL, TR, BL), so find c rather than assume it.
          */
         o = g_new(ATIVertex, n / 3 * 6);
         for (unsigned i = 0; i + 2 < n; i += 3) {
-            ATIVertex v3 = in[i + 2];
-            v3.x = in[i].x + in[i + 2].x - in[i + 1].x;
-            v3.y = in[i].y + in[i + 2].y - in[i + 1].y;
-            for (int c = 0; c < 3; c++) {
-                v3.tc[c][0] = in[i].tc[c][0] + in[i + 2].tc[c][0] -
-                              in[i + 1].tc[c][0];
-                v3.tc[c][1] = in[i].tc[c][1] + in[i + 2].tc[c][1] -
-                              in[i + 1].tc[c][1];
+            const ATIVertex *v = &in[i], *va, *vb, *vc;
+            ATIVertex v3;
+            int c = 1;
+
+            for (int j = 0; j < 3; j++) {
+                va = &v[(j + 1) % 3];
+                vb = &v[(j + 2) % 3];
+                if ((v[j].x == va->x && v[j].y == vb->y) ||
+                    (v[j].x == vb->x && v[j].y == va->y)) {
+                    c = j;
+                    break;
+                }
             }
-            o[k++] = in[i]; o[k++] = in[i + 1]; o[k++] = in[i + 2];
-            o[k++] = in[i]; o[k++] = in[i + 2]; o[k++] = v3;
+            vc = &v[c];
+            va = &v[(c + 1) % 3];
+            vb = &v[(c + 2) % 3];
+            v3 = v[2];
+            v3.x = va->x + vb->x - vc->x;
+            v3.y = va->y + vb->y - vc->y;
+            for (int u = 0; u < 3; u++) {
+                v3.tc[u][0] = va->tc[u][0] + vb->tc[u][0] - vc->tc[u][0];
+                v3.tc[u][1] = va->tc[u][1] + vb->tc[u][1] - vc->tc[u][1];
+            }
+            /* both triangles keep the winding of the three vertices sent */
+            o[k++] = v[0]; o[k++] = v[1]; o[k++] = v[2];
+            o[k++] = *va; o[k++] = v3; o[k++] = *vb;
         }
         *glprim = 0x0004;
         *out = o;
