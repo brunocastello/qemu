@@ -1964,6 +1964,18 @@ static const GraphicHwOps vmsvga_gpu_ops = {
 #endif
 
 #ifdef __APPLE__
+static char *vmsvga_vram_endpoint;
+static Notifier vmsvga_endpoint_exit;
+
+/* The endpoint and its folder belong to this process only */
+static void vmsvga_remove_vram_endpoint(Notifier *n, void *data)
+{
+    g_autofree char *dir = g_path_get_dirname(vmsvga_vram_endpoint);
+
+    unlink(vmsvga_vram_endpoint);
+    rmdir(dir);
+}
+
 /*
  * UTM: with passthrough-opengl-bridge=on and no explicit
  * VIM_PASSTHROUGH_OPENGL_INPROCESS_LIBRARY, use the host executor shipped
@@ -2027,6 +2039,9 @@ static void vmsvga_passthrough_opengl_default_env(void)
             g_file_set_contents(endpoint, plist, -1, NULL) &&
             chmod(endpoint, 0600) == 0) {
             setenv("VIM_OPENGL_VRAM_ENDPOINT", endpoint, 1);
+            vmsvga_vram_endpoint = g_steal_pointer(&endpoint);
+            vmsvga_endpoint_exit.notify = vmsvga_remove_vram_endpoint;
+            qemu_add_exit_notifier(&vmsvga_endpoint_exit);
         } else {
             warn_report("vmware-svga: could not write %s; "
                         "PassthroughOpenGL uses copied graphics", endpoint);
