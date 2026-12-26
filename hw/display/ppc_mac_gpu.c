@@ -1949,6 +1949,30 @@ static bool ppc_mac_gpu_display_update(void *opaque)
     uint32_t bpp_bytes = (s->disp.bpp + 7) / 8;
 
     /*
+     * Display sleep: qemu_vga.ndrv blanks the screen the VGA way, by clearing
+     * the palette address source bit of the attribute index.  Show black until
+     * the driver sets it again.  Zero is the reset value, not a request.
+     */
+    if (s->regs.vga_ar_index && !(s->regs.vga_ar_index & 0x20)) {
+        if (!s->blank_shown || mode_changed) {
+            DisplaySurface *ds = qemu_create_displaysurface(width, height);
+
+            memset(surface_data(ds), 0,
+                   (size_t)surface_stride(ds) * surface_height(ds));
+            qemu_console_set_surface(s->con, ds);
+            qemu_console_update_full(s->con);
+            qemu_console_set_mouse(s->con, 0, 0, false);
+            s->blank_shown = true;
+        }
+        return true;
+    }
+    if (s->blank_shown) {
+        s->blank_shown = false;
+        mode_changed = true;            /* build the picture's surface again */
+        ppc_mac_gpu_hwc_move(s);
+    }
+
+    /*
      * 15/16bpp (games switch the display to "thousands of colours"): the
      * Cocoa front end only understands 32bpp little-endian surfaces, so
      * expand the big-endian ARGB1555 / RGB565 scanout into the shadow buffer.
